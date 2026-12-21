@@ -184,6 +184,19 @@ test('following only fills the homepage with followed posts instead of suggestio
   assert.equal(b.request(homeRequest('next-position')).after, 'next-position');
 });
 
+test('a retry of the first request for followed posts also starts from the top', () => {
+  const b = browser({ ...ALL_ON, followingOnly: true });
+  b.load('/');
+  receive(b, [post('a', true)]);
+  const first = b.request(homeRequest('home-position'));
+  // The request failed, so Instagram sends it again.
+  assert.deepEqual(b.request(homeRequest('home-position')), first);
+  assert.deepEqual(receive(b, [post('a', true), post('b', true)]), { ids: 'b', more: true });
+  assert.equal(b.request(homeRequest('page-2')).after, 'page-2');
+  assert.equal(b.request(homeRequest('page-2')).after, 'page-2');
+  assert.equal(b.request(homeRequest('page-3')).after, 'page-3');
+});
+
 test('reloading the homepage from the top shows its posts again', () => {
   const b = browser({ ...ALL_ON, followingOnly: true });
   b.load('/');

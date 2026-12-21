@@ -76,9 +76,10 @@ export function buildFilterScript(settings: FilterSettings): string {
   }
 
   // State of the home feed since it was last loaded from the top.
-  var homePosts, emptyPages, switched;
+  var homePosts, homePosition, emptyPages, switched;
   function resetFeed() {
     homePosts = {};
+    homePosition = null;
     emptyPages = 0;
     switched = false;
   }
@@ -150,8 +151,10 @@ export function buildFilterScript(settings: FilterSettings): string {
       resetFeed();
       return body;
     }
-    // The homepage's position means nothing in the Following posts. Later positions come from them.
-    if (!switched) variables.after = null;
+    // The homepage's position means nothing in the Following posts, also when a failed request is
+    // sent again. Later positions come from the Following posts.
+    if (!switched) homePosition = variables.after;
+    if (variables.after === homePosition) variables.after = null;
     switched = true;
     variables.variant = 'following';
     variables.data.pagination_source = 'following';
