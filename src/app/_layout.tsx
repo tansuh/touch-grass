@@ -7,6 +7,8 @@ export default function RootLayout() {
     <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
       <Stack>
         <Stack.Screen name="index" options={{ title: 'Touch Grass' }} />
+        {/* Swiping back moves through Instagram's pages, so it must not also close the screen. */}
+        <Stack.Screen name="instagram" options={{ title: 'Instagram', gestureEnabled: false }} />
       </Stack>
     </ThemeProvider>
   );

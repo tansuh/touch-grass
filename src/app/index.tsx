@@ -1,5 +1,5 @@
-import { useTheme } from 'expo-router';
-import { ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { Link, useTheme } from 'expo-router';
+import { Platform, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 
 import { setFilter, useFilterSettings } from '@/filters/settings';
 
@@ -19,7 +19,7 @@ export default function FiltersScreen() {
       {settings.blockReels && (
         <FilterRow
           title="Allow reels from friends"
-          description="Open a single reel someone sends you."
+          description="Open a single reel someone sends you in messages."
           value={settings.allowReelsFromFriends}
           onChange={(value) => setFilter('allowReelsFromFriends', value)}
         />
@@ -30,9 +30,19 @@ export default function FiltersScreen() {
         value={settings.followingOnly}
         onChange={(value) => setFilter('followingOnly', value)}
       />
-      <Text style={[styles.note, { color: colors.text }]}>
-        Your choices are saved, but filtering is not connected to Instagram yet.
-      </Text>
+      {Platform.OS === 'ios' ? (
+        <Link href="/instagram" asChild>
+          <Pressable
+            accessibilityRole="button"
+            style={StyleSheet.flatten([styles.button, { backgroundColor: colors.primary }])}>
+            <Text style={styles.buttonText}>Open Instagram</Text>
+          </Pressable>
+        </Link>
+      ) : (
+        <Text style={[styles.note, { color: colors.text }]}>
+          Your choices are saved, but filtering is not available on Android yet.
+        </Text>
+      )}
     </ScrollView>
   );
 }
@@ -69,5 +79,7 @@ const styles = StyleSheet.create({
   label: { flex: 1, gap: 2 },
   title: { fontSize: 17, fontWeight: '600' },
   description: { fontSize: 14, opacity: 0.7 },
+  button: { alignItems: 'center', padding: 16, borderRadius: 12 },
+  buttonText: { color: '#fff', fontSize: 17, fontWeight: '600' },
   note: { fontSize: 13, opacity: 0.6 },
 });
