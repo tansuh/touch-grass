@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 
 import { setFilter, useFilterSettings } from '@/filters/settings';
+import { BRAND_GREEN } from '@/theme';
 
 /** The filter switches. `children` go below them. */
 export function FilterList({ children }: { children?: ReactNode }) {
@@ -55,6 +56,7 @@ function FilterRow({ title, description, value, onChange }: FilterRowProps) {
       <Switch
         accessibilityLabel={title}
         accessibilityHint={description}
+        trackColor={{ true: BRAND_GREEN }}
         value={value}
         onValueChange={onChange}
       />

@@ -1,10 +1,12 @@
-import { DarkTheme, DefaultTheme, router, Stack, ThemeProvider } from 'expo-router';
+import { router, Stack, ThemeProvider } from 'expo-router';
 import { Button, useColorScheme } from 'react-native';
 
+import { darkTheme, lightTheme } from '@/theme';
+
 export default function RootLayout() {
-  const colorScheme = useColorScheme();
+  const theme = useColorScheme() === 'dark' ? darkTheme : lightTheme;
   return (
-    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
+    <ThemeProvider value={theme}>
       <Stack>
         <Stack.Screen name="index" options={{ title: 'Touch Grass' }} />
         {/* A modal, so Instagram stays loaded underneath. */}
@@ -13,7 +15,9 @@ export default function RootLayout() {
           options={{
             title: 'Filters',
             presentation: 'modal',
-            headerRight: () => <Button title="Done" onPress={() => router.back()} />,
+            headerRight: () => (
+              <Button title="Done" color={theme.colors.primary} onPress={() => router.back()} />
+            ),
           }}
         />
       </Stack>

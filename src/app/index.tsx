@@ -5,6 +5,7 @@ import { Button, Platform, Pressable, StyleSheet, Text } from 'react-native';
 import { FilterList } from '@/filters/filter-list';
 import { finishIntro, isIntroDone } from '@/filters/settings';
 import { InstagramView } from '@/instagram/instagram-view';
+import { BRAND_GREEN } from '@/theme';
 
 export default function HomeScreen() {
   const { colors } = useTheme();
@@ -29,7 +30,7 @@ export default function HomeScreen() {
             finishIntro();
             setIntroDone(true);
           }}
-          style={[styles.button, { backgroundColor: colors.primary }]}>
+          style={styles.button}>
           <Text style={styles.buttonText}>Open Instagram</Text>
         </Pressable>
       </FilterList>
@@ -42,7 +43,9 @@ export default function HomeScreen() {
         options={{
           // iOS 26+ makes the header see-through by default, which would cover the top of the page.
           headerTransparent: false,
-          headerRight: () => <Button title="Filters" onPress={() => router.push('/filters')} />,
+          headerRight: () => (
+            <Button title="Filters" color={colors.primary} onPress={() => router.push('/filters')} />
+          ),
         }}
       />
       <InstagramView />
@@ -51,7 +54,7 @@ export default function HomeScreen() {
 }
 
 const styles = StyleSheet.create({
-  button: { alignItems: 'center', padding: 16, borderRadius: 12 },
+  button: { alignItems: 'center', backgroundColor: BRAND_GREEN, padding: 16, borderRadius: 12 },
   buttonText: { color: '#fff', fontSize: 17, fontWeight: '600' },
   note: { fontSize: 13, opacity: 0.6 },
 });
