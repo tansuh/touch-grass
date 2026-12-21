@@ -212,6 +212,21 @@ test('turning on Reels blocking leaves the Reels feed', () => {
   assert.equal(off.withSettings(ALL_ON).load('/reels/BBB/'), '/');
 });
 
+test('turning on Reels blocking does not go back to a Reels page seen before', () => {
+  const off = browser({ ...ALL_ON, blockReels: false });
+  off.load('/reels/');
+  off.push('/reels/AAA/');
+  const on = off.withSettings(ALL_ON);
+  assert.equal(on.load('/reels/AAA/'), null);
+  assert.equal(on.push('/reels/BBB/'), '/');
+});
+
+test('turning on Reels blocking on a profile\'s Reels leaves that page', () => {
+  const off = browser({ ...ALL_ON, blockReels: false });
+  off.load('/someone/reels/');
+  assert.equal(off.withSettings(ALL_ON).load('/someone/reels/'), '/');
+});
+
 test('decides where links open', () => {
   assert.equal(whereToOpen('https://www.instagram.com/direct/inbox/'), 'in-app');
   assert.equal(whereToOpen('https://m.facebook.com/login.php'), 'in-app');

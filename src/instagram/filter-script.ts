@@ -200,7 +200,9 @@ export function buildFilterScript(settings: FilterSettings): string {
   function onRoute() {
     var path = location.pathname;
     if (isBlocked(path)) {
-      location.replace(read('safe') || '/');
+      // The saved page may be blocked too, if it was saved before the filter was turned on.
+      var safe = read('safe') || '/';
+      location.replace(isBlocked(safe.split('?')[0]) ? '/' : safe);
       return;
     }
     var target = classify(path);
