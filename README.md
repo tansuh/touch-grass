@@ -89,6 +89,10 @@ GitHub runs the same checks on every push to `main` and on pull requests.
 
 The `ios` and `android` folders are generated and not in Git. Change `app.json` instead of editing them.
 
+## Licence
+
+[MIT](LICENSE)
+
 ## Disclaimer
 
 Touch Grass is an unofficial project. It is not affiliated with or endorsed by Instagram or Meta.
