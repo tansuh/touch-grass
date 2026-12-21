@@ -132,6 +132,34 @@ for (const path of ['/explore/tags/cats/', '/explore/search/keyword/?q=cats', '/
   });
 }
 
+test('says that posts are hidden instead of showing a spinner for more', async ({ site, page }) => {
+  // The rows of posts keep their space when hidden, and the spinner stays until the page is scrolled.
+  const body = (posts: string) => `<main>
+    <nav>#cats</nav>
+    <div><div>
+      <div id="grid" style="height: 800px">${posts}</div>
+      <div><div id="spinner" role="progressbar">Loading</div></div>
+    </div></div>
+  </main>`;
+  const message = () =>
+    page.evaluate(() => getComputedStyle(document.querySelector('nav + div')!, '::before').content);
+
+  await site.open('/explore/search/keyword/?q=cats', FOLLOWING_ONLY, body('<a href="/p/AAA/">Post</a>'));
+  await expect(page.getByText('#cats')).toBeVisible();
+  await expect(page.locator('#spinner')).toBeHidden();
+  await expect(page.locator('#grid')).toBeHidden();
+  expect(await message()).toContain('Only people I follow');
+
+  // Before any posts arrive, the page really is loading.
+  await site.open('/explore/search/keyword/?q=cats', FOLLOWING_ONLY, body(''));
+  await expect(page.locator('#spinner')).toBeVisible();
+  expect(await message()).toBe('none');
+
+  await site.open('/explore/search/keyword/?q=cats', OFF, body('<a href="/p/AAA/">Post</a>'));
+  await expect(page.locator('#spinner')).toBeVisible();
+  expect(await message()).toBe('none');
+});
+
 test('going back applies the filters for that page', async ({ site, page }) => {
   await site.open('/explore/', FOLLOWING_ONLY, EXPLORE);
   await site.push('/someone/');

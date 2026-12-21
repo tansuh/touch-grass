@@ -53,7 +53,7 @@ export function buildFilterScript(settings: FilterSettings): string {
   }
 
   function cssFor(page) {
-    var hidden = [];
+    var hidden = [], message = '';
     if (settings.blockReels) {
       hidden.push('a[href="/reels/"]', 'a[href^="/reels/?"]', 'a[href$="/reels/"]');
       if (page === 'feed') hidden.push('article:has(a[href*="/reel/"])');
@@ -63,8 +63,14 @@ export function buildFilterScript(settings: FilterSettings): string {
     // them, and keep the search box and the accounts it finds.
     if (settings.followingOnly && page === 'explore') {
       hidden.push('main a[href*="/p/"]', 'main a[href*="/reel/"]');
+      // Hidden posts leave their empty space and a spinner for more posts, as if still loading.
+      var hasPosts = ':has(a[href*="/p/"],a[href*="/reel/"])';
+      hidden.push('main' + hasPosts + ' [role="progressbar"]');
+      hidden.push('main div' + hasPosts + ':has(+ div > [role="progressbar"])');
+      message = 'main' + hasPosts + '>nav+div::before{content:"Only people I follow is on, so posts here are hidden.";' +
+        'display:block;padding:48px 24px;text-align:center;opacity:.6}';
     }
-    return hidden.length ? hidden.join(',') + '{display:none !important}' : '';
+    return (hidden.length ? hidden.join(',') + '{display:none !important}' : '') + message;
   }
 
   var sheet = new CSSStyleSheet();
