@@ -1,4 +1,5 @@
-import { useMemo, useRef } from 'react';
+import { useFocusEffect } from 'expo-router';
+import { useCallback, useMemo, useRef } from 'react';
 import { ActivityIndicator, Linking, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
@@ -11,10 +12,21 @@ function openInBrowser(url: string) {
   Linking.openURL(url).catch((error) => console.warn('Could not open link', error));
 }
 
-export default function InstagramScreen() {
+export function InstagramView() {
   const settings = useFilterSettings();
   const script = useMemo(() => buildFilterScript(settings), [settings]);
   const webView = useRef<WebView<object>>(null);
+  const loadedScript = useRef(script);
+
+  // The page keeps running while the filters are open on top of it. Changed filters only take
+  // effect on a page load, so reload once when the user comes back, and only if they changed.
+  useFocusEffect(
+    useCallback(() => {
+      if (loadedScript.current === script) return;
+      loadedScript.current = script;
+      webView.current?.reload();
+    }, [script]),
+  );
 
   return (
     <SafeAreaView edges={['bottom']} style={styles.fill}>

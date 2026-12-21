@@ -6,8 +6,8 @@ An iPhone and Android app for using Instagram with filters you choose and combin
 - Only see content from people you follow
 - Screen time limits (idea, not built)
 
-On iPhone, Instagram's website opens inside the app with the filters applied. Filtering on Android is
-not built yet.
+On iPhone, the app opens straight into Instagram's website with the filters applied, and the Filters
+button changes them. Filtering on Android is not built yet.
 
 ## Development
 

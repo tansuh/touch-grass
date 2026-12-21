@@ -1,5 +1,5 @@
-import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
-import { useColorScheme } from 'react-native';
+import { DarkTheme, DefaultTheme, router, Stack, ThemeProvider } from 'expo-router';
+import { Button, useColorScheme } from 'react-native';
 
 export default function RootLayout() {
   const colorScheme = useColorScheme();
@@ -7,14 +7,13 @@ export default function RootLayout() {
     <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
       <Stack>
         <Stack.Screen name="index" options={{ title: 'Touch Grass' }} />
+        {/* A modal, so Instagram stays loaded underneath. */}
         <Stack.Screen
-          name="instagram"
+          name="filters"
           options={{
-            title: 'Instagram',
-            // iOS 26+ makes the header see-through by default, which would cover the top of the page.
-            headerTransparent: false,
-            // Swiping back moves through Instagram's pages, so it must not also close the screen.
-            gestureEnabled: false,
+            title: 'Filters',
+            presentation: 'modal',
+            headerRight: () => <Button title="Done" onPress={() => router.back()} />,
           }}
         />
       </Stack>

@@ -8,8 +8,7 @@ import { whereToOpen } from '../src/instagram/urls.ts';
 const ALL_ON = { blockReels: true, allowReelsFromFriends: true, followingOnly: false };
 
 /** A minimal stand-in for the page. `load` is a full page load, `push` is in-page navigation. */
-function browser(settings) {
-  const session = new Map();
+function browser(settings, session = new Map()) {
   let page;
   function load(url) {
     const parsed = new URL(url, 'https://www.instagram.com');
@@ -51,7 +50,14 @@ function browser(settings) {
     page.context.history.pushState(null, '', url);
     return page.redirect;
   }
-  return { load, push, css: () => page.css };
+  function replace(url) {
+    page.redirect = null;
+    page.context.history.replaceState(null, '', url);
+    return page.redirect;
+  }
+  /** The same tab after the user changes filters. */
+  const withSettings = (next) => browser(next, session);
+  return { load, push, replace, withSettings, css: () => page.css };
 }
 
 test('blocks the Reels feed on load and on in-page navigation', () => {
@@ -104,6 +110,31 @@ test('following only uses the Following feed without looping', () => {
   assert.equal(b.load('/?variant=following'), null);
   assert.equal(b.push('/someone/'), null);
   assert.equal(b.push('/'), '/?variant=following');
+});
+
+test('following only cannot be left through the back arrow on the Following feed', () => {
+  const b = browser({ ...ALL_ON, followingOnly: true });
+  b.load('/?variant=following');
+  assert.equal(b.replace('/'), null, 'accepts Instagram dropping the parameter');
+  b.load('/?variant=following');
+  assert.equal(b.push('/'), '/?variant=following');
+});
+
+test('turning off following only goes back to the normal feed once', () => {
+  const on = browser({ ...ALL_ON, followingOnly: true });
+  on.load('/');
+  on.load('/?variant=following');
+  const off = on.withSettings(ALL_ON);
+  assert.equal(off.load('/?variant=following'), '/');
+  assert.equal(off.load('/'), null);
+  assert.equal(off.load('/?variant=following'), null, 'the user can still pick it themselves');
+});
+
+test('turning on Reels blocking leaves the Reels feed', () => {
+  const off = browser({ ...ALL_ON, blockReels: false });
+  off.load('/');
+  off.push('/reels/AAA/');
+  assert.equal(off.withSettings(ALL_ON).load('/reels/BBB/'), '/');
 });
 
 test('decides where links open', () => {

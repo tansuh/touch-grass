@@ -11,6 +11,7 @@ export type FilterSettings = {
 };
 
 const STORAGE_KEY = 'filter-settings';
+const INTRO_KEY = 'filter-intro-done';
 
 const DEFAULTS: FilterSettings = {
   blockReels: true,
@@ -54,4 +55,13 @@ function subscribe(listener: () => void) {
 
 export function useFilterSettings(): FilterSettings {
   return useSyncExternalStore(subscribe, getFilterSettings);
+}
+
+/** Whether the user has been through the filters once, which the app asks before showing Instagram. */
+export function isIntroDone(): boolean {
+  return Storage.getItemSync(INTRO_KEY) === 'true';
+}
+
+export function finishIntro() {
+  Storage.setItemSync(INTRO_KEY, 'true');
 }

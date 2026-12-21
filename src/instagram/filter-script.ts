@@ -65,21 +65,32 @@ export function buildFilterScript(settings: FilterSettings): string {
     }
   }
 
-  function onRoute(freshLoad) {
+  // how: 'load', 'pushState', 'replaceState' or 'back'.
+  function onRoute(how) {
     var path = location.pathname;
     var previous = read('path');
+    var freshLoad = how === 'load';
     if (isBlocked(path)) {
       location.replace(read('safe') || '/');
       return;
     }
     var target = classify(path);
+    var isFollowing = /[?&]variant=following(&|$)/.test(location.search);
+    // The filter was turned off while on the feed that we had switched to.
+    if (!settings.followingOnly && read('forced') === '1') {
+      write('forced', null);
+      if (freshLoad && target.page === 'feed' && isFollowing) {
+        location.replace('/');
+        return;
+      }
+    }
     if (settings.followingOnly && target.page === 'feed') {
-      var isFollowing = /[?&]variant=following(&|$)/.test(location.search);
-      // If Instagram drops the parameter after our redirect, accept that instead of looping.
-      var justRedirected = freshLoad && read('redirected') === '1';
+      // If Instagram itself drops the parameter from the feed, accept that instead of looping.
+      var dropped = freshLoad ? read('redirected') === '1' : how === 'replaceState' && previous === '/';
       write('redirected', null);
-      if (!isFollowing && !justRedirected && (freshLoad || previous !== '/')) {
+      if (!isFollowing && !dropped) {
         write('redirected', '1');
+        write('forced', '1');
         location.replace(FOLLOWING);
         return;
       }
@@ -94,12 +105,12 @@ export function buildFilterScript(settings: FilterSettings): string {
     var original = history[name];
     history[name] = function () {
       var result = original.apply(this, arguments);
-      onRoute(false);
+      onRoute(name);
       return result;
     };
   });
-  window.addEventListener('popstate', function () { onRoute(false); });
-  window.addEventListener('pageshow', function (event) { if (event.persisted) onRoute(false); });
+  window.addEventListener('popstate', function () { onRoute('back'); });
+  window.addEventListener('pageshow', function (event) { if (event.persisted) onRoute('back'); });
 
   document.addEventListener('click', function (event) {
     var link = event.target && event.target.closest && event.target.closest('a[href]');
@@ -108,10 +119,13 @@ export function buildFilterScript(settings: FilterSettings): string {
     if (!goHome && !isBlocked(link.pathname)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (goHome) location.assign(FOLLOWING);
+    if (goHome) {
+      write('forced', '1');
+      location.assign(FOLLOWING);
+    }
   }, true);
 
   window.__touchGrass = true;
-  onRoute(true);
+  onRoute('load');
 })(${JSON.stringify(settings)}); true;`;
 }
