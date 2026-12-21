@@ -4,9 +4,15 @@ import type { FilterSettings } from '../../src/filters/settings';
 import { buildFilterScript } from '../../src/instagram/filter-script';
 
 const ORIGIN = 'https://www.instagram.com';
-const OFF: FilterSettings = { blockReels: false, allowReelsFromFriends: true, followingOnly: false };
+const OFF: FilterSettings = {
+  blockReels: false,
+  allowReelsFromFriends: true,
+  followingOnly: false,
+  blockVerified: false,
+};
 const BLOCK_REELS = { ...OFF, blockReels: true };
 const FOLLOWING_ONLY = { ...OFF, followingOnly: true };
+const BLOCK_VERIFIED = { ...OFF, blockVerified: true };
 
 /** Serves the same stand-in page for every address, with the filter script ahead of its content. */
 class Site {
@@ -72,6 +78,23 @@ test('hides Reels posts in the feed', async ({ site, page }) => {
 
   await site.open('/', OFF, body);
   await expect(page.locator('#reel')).toBeVisible();
+});
+
+test('allows zooming, which Instagram turns off', async ({ site, page }) => {
+  const viewport = page.locator('meta[name="viewport"]').last();
+  const limits = 'width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, viewport-fit=cover';
+  await site.open('/', OFF, `<meta name="viewport" content="${limits}"><input style="font-size: 12px">`);
+  const allowed = 'width=device-width, initial-scale=1, minimum-scale=1, viewport-fit=cover';
+  await expect(viewport).toHaveAttribute('content', allowed);
+  // Safari zooms in on a text box with smaller text when it is tapped.
+  await expect(page.locator('input')).toHaveCSS('font-size', '16px');
+
+  await page.evaluate((content) => {
+    const metas = document.querySelectorAll('meta[name="viewport"]');
+    metas[metas.length - 1].setAttribute('content', content);
+  }, `${limits}, user-scalable=no`);
+  await site.push('/someone/');
+  await expect(viewport).toHaveAttribute('content', allowed);
 });
 
 test('hides the Reels tab', async ({ site, page }) => {
@@ -237,6 +260,30 @@ test('loads more on the homepage without waiting for a touch', async ({ site, pa
   const sent = JSON.parse(new URLSearchParams(site.dataRequests[0]).get('variables') ?? '');
   expect(sent).toEqual({ after: null, variant: 'following', data: { pagination_source: 'following' } });
   expect(await page.evaluate('scrollY')).toBeLessThan(5);
+});
+
+test('loads more when the first posts are all from verified accounts', async ({ site, page }) => {
+  const media = { id: '1', code: 'AAA', product_type: 'feed', user: { pk: '7', is_verified: true } };
+  const friend = { id: '2', code: 'BBB', product_type: 'feed', user: { pk: '8', is_verified: false } };
+  const data = (post: object) =>
+    JSON.stringify({ xdt_api__v1__feed__timeline__connection: { edges: [{ node: { media: post } }] } });
+  const body = `<main><p>Stories</p><article>Celebrity <a href="/star/p/AAA/">Post</a></article>
+    <div style="height: 3000px"></div></main>
+    <script>
+      JSON.parse('${data(media)}');
+      addEventListener('scroll', function () {
+        var request = new XMLHttpRequest();
+        request.open('POST', '/graphql/query');
+        request.onload = function () { JSON.parse('${data(friend)}'); };
+        request.send('more');
+      }, { once: true });
+    </script>`;
+  await site.open('/', BLOCK_VERIFIED, body);
+  await expect(page.getByText('Stories')).toBeVisible();
+  await expect(page.locator('article')).toBeHidden();
+  await expect.poll(() => site.dataRequests).toEqual(['more']);
+  await page.waitForTimeout(1500);
+  expect(await page.evaluate('scrollY')).toBeLessThan(3);
 });
 
 test.describe('homepage posts without feed data', () => {

@@ -33,6 +33,12 @@ export function FilterList({ children }: { children?: ReactNode }) {
         value={settings.followingOnly}
         onChange={(value) => setFilter('followingOnly', value)}
       />
+      <FilterRow
+        title="Block verified accounts"
+        description="Hide homepage posts from accounts with a blue tick, even if you follow them."
+        value={settings.blockVerified}
+        onChange={(value) => setFilter('blockVerified', value)}
+      />
       {children}
     </ScrollView>
   );

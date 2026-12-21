@@ -5,7 +5,12 @@ import vm from 'node:vm';
 import { buildFilterScript } from '../src/instagram/filter-script.ts';
 import { whereToOpen } from '../src/instagram/urls.ts';
 
-const ALL_ON = { blockReels: true, allowReelsFromFriends: true, followingOnly: false };
+const ALL_ON = {
+  blockReels: true,
+  allowReelsFromFriends: true,
+  followingOnly: false,
+  blockVerified: false,
+};
 
 /** A minimal stand-in for the page. `load` is a full page load, `push` is in-page navigation. */
 function browser(settings, session = new Map(), cookie = 'x=1; ds_user_id=42') {
@@ -37,7 +42,7 @@ function browser(settings, session = new Map(), cookie = 'x=1; ds_user_id=42') {
           page.css = css;
         }
       },
-      document: { cookie, adoptedStyleSheets: [], addEventListener() {} },
+      document: { cookie, adoptedStyleSheets: [], addEventListener() {}, querySelectorAll: () => [] },
       addEventListener() {},
       setInterval() {},
       ReactNativeWebView: { postMessage: (message) => page.messages.push(message) },
@@ -125,7 +130,7 @@ test('changes nothing when every filter is off', () => {
   const b = browser({ blockReels: false, allowReelsFromFriends: false, followingOnly: false });
   assert.equal(b.load('/reels/'), null);
   assert.equal(b.load('/'), null);
-  assert.equal(b.css(), '');
+  assert.doesNotMatch(b.css(), /display/);
 });
 
 const FEED = 'xdt_api__v1__feed__timeline__connection';
@@ -229,6 +234,72 @@ test('a page of only followed Reels does not end the feed', () => {
 test('blocking Reels alone removes only Reels from the feed', () => {
   const edges = [post('a', true), suggested('reel', { product_type: 'clips' }), suggested('b'), AD];
   assert.deepEqual(feed(ALL_ON, edges), { ids: 'a b ad', more: true });
+});
+
+const VERIFIED = { ...ALL_ON, blockReels: false, blockVerified: true };
+const by = (id, is_verified, extra = {}) => ({
+  node: {
+    media: {
+      id,
+      code: `code-${id}`,
+      user: { pk: `u-${id}`, is_verified, friendship_status: { following: true } },
+      ...extra,
+    },
+  },
+});
+
+test('blocking verified accounts removes their posts, followed or suggested', () => {
+  const edges = [
+    by('friend', false),
+    by('celebrity', true),
+    { node: { explore_story: by('suggested-celebrity', true).node } },
+    { node: { explore_story: by('suggested', false).node } },
+    AD,
+  ];
+  assert.deepEqual(feed(VERIFIED, edges), { ids: 'friend suggested ad', more: true });
+  assert.equal(feed({ ...VERIFIED, blockVerified: false }, edges).ids.split(' ').length, 5);
+});
+
+test('blocking verified accounts keeps your own posts', () => {
+  const own = { node: { media: { id: 'own', user: { pk: '42', is_verified: true } } } };
+  assert.deepEqual(feed(VERIFIED, [own]), { ids: 'own', more: true });
+});
+
+test('blocking verified accounts works together with the other filters', () => {
+  const edges = [
+    by('friend', false),
+    by('celebrity', true),
+    by('reel', false, { product_type: 'clips' }),
+    { node: { explore_story: by('suggested', false).node } },
+  ];
+  const all = { blockReels: true, allowReelsFromFriends: true, followingOnly: true, blockVerified: true };
+  assert.deepEqual(feed(all, edges), { ids: 'friend', more: true });
+});
+
+test('a first page with only blocked posts keeps one, or Instagram replaces the homepage', () => {
+  const b = browser(VERIFIED);
+  b.load('/');
+  assert.deepEqual(receive(b, [by('a', true), by('b', true)]), { ids: 'a', more: true });
+  assert.match(b.css(), /article:has\(a\[href\*="\/code-a\/"\]\)/);
+  assert.deepEqual(receive(b, [by('c', true)]), { ids: '', more: true });
+  b.push('/p/code-a/');
+  assert.doesNotMatch(b.css(), /code-a/);
+});
+
+test('later pages with only blocked posts are removed completely', () => {
+  const b = browser(VERIFIED);
+  b.load('/');
+  assert.deepEqual(receive(b, [CAUGHT_UP]), { ids: 'end', more: true });
+  assert.deepEqual(receive(b, [by('a', true)]), { ids: '', more: true });
+});
+
+test('reports feed data without the verified mark', () => {
+  const b = browser(VERIFIED);
+  b.load('/');
+  receive(b, [by('a', false)]);
+  assert.deepEqual(b.messages(), []);
+  receive(b, [by('b', undefined)]);
+  assert.deepEqual(b.messages(), ['filter-problem:feed-shape']);
 });
 
 test('turning on Reels blocking leaves the Reels feed', () => {

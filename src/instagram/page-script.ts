@@ -6,7 +6,7 @@ import { LOGIN_ENDED, LOGIN_STARTED, PROBLEM_PREFIX } from './messages';
  * `scripts/build-page-script.js` turns it into a string, so restart Metro after changing it.
  *
  * Instagram changes its site often: the paths, selectors and data fields that this depends on are
- * all in `classify`, `cssFor`, `checkShape`, `filterFeed` and `requestFollowingPosts`.
+ * all in `classify`, `cssFor`, `checkShape`, `filterFeed`, `requestFollowingPosts` and `allowZoom`.
  */
 
 declare global {
@@ -20,8 +20,14 @@ type Id = string | number;
 type Media = {
   pk?: Id;
   id?: Id;
+  code?: string;
   product_type?: string;
-  user?: { pk?: Id; id?: Id; friendship_status?: { following?: boolean } | null } | null;
+  user?: {
+    pk?: Id;
+    id?: Id;
+    is_verified?: boolean;
+    friendship_status?: { following?: boolean } | null;
+  } | null;
   coauthor_producers?: unknown[] | null;
 };
 type CaughtUp = { title?: string; subtitle?: string };
@@ -41,10 +47,12 @@ const FEED_KEY = 'xdt_api__v1__feed__timeline__connection';
 export function run(settings: FilterSettings) {
   if (window.__touchGrass || !/(^|\.)instagram\.com$/.test(location.hostname)) return;
 
+  const anyFilter = settings.blockReels || settings.followingOnly || settings.blockVerified;
+
   // Tells the app that the filters may not be working. Send only a fixed code, never page content.
   const reported: Record<string, boolean> = {};
   function report(code: string) {
-    if (reported[code] || !(settings.blockReels || settings.followingOnly)) return;
+    if (reported[code] || !anyFilter) return;
     reported[code] = true;
     window.ReactNativeWebView?.postMessage(PROBLEM_PREFIX + code);
   }
@@ -119,8 +127,21 @@ export function run(settings: FilterSettings) {
         'content:"Only people I follow is on, so posts here are hidden.";' +
         'display:block;padding:48px 24px;text-align:center;opacity:.6}';
     }
-    return (hidden.length ? hidden.join(',') + '{display:none !important}' : '') + message;
+    if (page === 'feed' && keptPost) hidden.push(`article:has(a[href*="/${keptPost}/"])`);
+    // Safari zooms in on a text box with smaller text when it is tapped, now that zooming is allowed.
+    const inputs = 'input,textarea,[contenteditable="true"]{font-size:16px !important}';
+    return (hidden.length ? hidden.join(',') + '{display:none !important}' : '') + message + inputs;
   }
+
+  // Instagram turns zooming off for the whole page.
+  function allowZoom() {
+    for (const viewport of document.querySelectorAll('meta[name="viewport"]')) {
+      const content = viewport.getAttribute('content') || '';
+      const allowed = content.replace(/,?\s*(maximum-scale|user-scalable)\s*=[^,]*/g, '');
+      if (allowed !== content) viewport.setAttribute('content', allowed);
+    }
+  }
+  document.addEventListener('DOMContentLoaded', allowZoom);
 
   const sheet = new CSSStyleSheet();
   function applyCss(page: Page) {
@@ -137,11 +158,18 @@ export function run(settings: FilterSettings) {
   let homePosition: string | null = null;
   let emptyPages = 0;
   let switched = false;
+  let isFirstPage = true;
+  let hasPosts = false;
+  // The code of a blocked post that is still in the page but hidden. See `filterFeed`.
+  let keptPost: string | null = null;
   function resetFeed() {
     homePosts = {};
     homePosition = null;
     emptyPages = 0;
     switched = false;
+    isFirstPage = true;
+    hasPosts = false;
+    keptPost = null;
   }
 
   // Every post has the fields the filters read. If a whole page lacks one, Instagram changed it.
@@ -155,10 +183,13 @@ export function run(settings: FilterSettings) {
       (media) => media.user?.friendship_status?.following === undefined,
     );
     const noType = posts.every((media) => media.product_type === undefined);
+    const noVerified = posts.every((media) => media.user?.is_verified === undefined);
     if (
       (nodes.length && !known) ||
       (posts.length &&
-        ((settings.followingOnly && noFollowing) || (settings.blockReels && noType)))
+        ((settings.followingOnly && noFollowing) ||
+          (settings.blockReels && noType) ||
+          (settings.blockVerified && noVerified)))
     ) {
       report('feed-shape');
     }
@@ -169,7 +200,7 @@ export function run(settings: FilterSettings) {
     checkShape(feed.edges);
     const viewer = (document.cookie.match(/(?:^|; )ds_user_id=([0-9]+)/) || [])[1];
     let hasFollowed = false;
-    feed.edges = feed.edges.filter((edge) => {
+    const edges = feed.edges.filter((edge) => {
       const node = edge?.node || {};
       // If a new feed has no posts and not even the "You're all caught up" message, Instagram
       // replaces the whole homepage, stories included, with accounts to follow.
@@ -191,8 +222,26 @@ export function run(settings: FilterSettings) {
         if (switched && homePosts[id]) return false;
         if (!switched) homePosts[id] = true;
       }
+      const user = media?.user;
+      if (settings.blockVerified && user?.is_verified && String(user.pk || user.id) !== viewer) {
+        return false;
+      }
       return !(settings.blockReels && media && media.product_type === 'clips');
     });
+    hasPosts ||= edges.some((edge) => !edge?.node?.end_of_feed_demarcator);
+    // Instagram also replaces the homepage if the filters leave nothing of its first posts. Keep one
+    // of them in the data and hide it on the page.
+    if (!edges.length && isFirstPage) {
+      const codeOf = (edge: Edge) => (edge?.node?.media || edge?.node?.explore_story?.media)?.code;
+      const kept = feed.edges.find(codeOf);
+      if (kept) {
+        edges.push(kept);
+        keptPost = codeOf(kept)!;
+        applyCss(classify(location.pathname).page);
+      }
+    }
+    feed.edges = edges;
+    isFirstPage = false;
     // The first page can be empty. After that, stop, or the page would keep asking for more.
     emptyPages = hasFollowed ? 0 : emptyPages + 1;
     if (settings.followingOnly && feed.page_info && emptyPages > 1) {
@@ -248,17 +297,21 @@ export function run(settings: FilterSettings) {
     }
   }
 
-  if (settings.followingOnly) {
-    document.addEventListener('DOMContentLoaded', hideSuggestedHeading);
-    // Instagram only loads more after the first scroll, so a homepage with no new posts would
-    // show a spinner until touched. Nudge it by a pixel until it asks for more.
+  // Instagram only loads more after the first scroll, so a homepage with no new posts, or only
+  // blocked ones, would show a spinner until touched. Nudge it by a pixel until it asks for more.
+  if (anyFilter) {
     window.addEventListener('load', () => {
       let tries = 0;
       const nudge = setInterval(() => {
-        if (switched || !caughtUp || location.pathname !== '/' || ++tries > 10) clearInterval(nudge);
+        const waiting = (settings.followingOnly && caughtUp && !switched) || (keptPost && !hasPosts);
+        if (!waiting || location.pathname !== '/' || ++tries > 10) clearInterval(nudge);
         else window.scrollBy(0, 1);
       }, 1000);
     });
+  }
+
+  if (settings.followingOnly) {
+    document.addEventListener('DOMContentLoaded', hideSuggestedHeading);
     new MutationObserver((changes) => {
       const title = caughtUp?.title;
       if (!title) return;
@@ -294,7 +347,7 @@ export function run(settings: FilterSettings) {
   }
 
   // Both the data inside the page and the data loaded while scrolling go through JSON.parse.
-  if (settings.followingOnly || settings.blockReels) {
+  if (anyFilter) {
     const parse = JSON.parse;
     JSON.parse = function (this: unknown, ...args: Parameters<typeof parse>) {
       const result = parse.apply(this as JSON, args);
@@ -335,6 +388,7 @@ export function run(settings: FilterSettings) {
     write('path', path);
     if (target.page !== 'reel') write('safe', path + location.search);
     applyCss(target.page);
+    allowZoom();
   }
 
   for (const name of ['pushState', 'replaceState'] as const) {
