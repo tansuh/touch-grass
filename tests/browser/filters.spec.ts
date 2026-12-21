@@ -15,10 +15,14 @@ class Site {
   /** Addresses of the pages that were loaded, and the bodies of the data requests that were sent. */
   loads: string[] = [];
   dataRequests: string[] = [];
+  /** What the script told the app. */
+  messages: string[] = [];
 
   constructor(readonly page: Page) {}
 
   async start() {
+    await this.page.exposeFunction('postToApp', (message: string) => this.messages.push(message));
+    await this.page.addInitScript('window.ReactNativeWebView = { postMessage: window.postToApp }');
     await this.page.route('**/*', (route) => {
       const request = route.request();
       const url = new URL(request.url());
@@ -194,4 +198,35 @@ test('loads more on the homepage without waiting for a touch', async ({ site, pa
   const sent = JSON.parse(new URLSearchParams(site.dataRequests[0]).get('variables') ?? '');
   expect(sent).toEqual({ after: null, variant: 'following', data: { pagination_source: 'following' } });
   expect(await page.evaluate('scrollY')).toBeLessThan(5);
+});
+
+test.describe('homepage posts without feed data', () => {
+  const POST = '<article><a href="/someone/p/AAA/">Post</a></article>';
+
+  async function messagesAfterAWhile(site: Site, path: string, settings: FilterSettings, body: string) {
+    await site.page.clock.install();
+    await site.open(path, settings, body);
+    await site.page.clock.runFor(30_000);
+    return site.messages;
+  }
+
+  test('are reported once', async ({ site }) => {
+    expect(await messagesAfterAWhile(site, '/', BLOCK_REELS, POST)).toEqual(['filter-problem:feed-missing']);
+  });
+
+  test('are fine when the feed data was seen', async ({ site }) => {
+    expect(await messagesAfterAWhile(site, '/', BLOCK_REELS, POST + CAUGHT_UP)).toEqual([]);
+  });
+
+  test('are fine when no filter is on', async ({ site }) => {
+    expect(await messagesAfterAWhile(site, '/', OFF, POST)).toEqual([]);
+  });
+
+  test('are not expected on other pages', async ({ site }) => {
+    expect(await messagesAfterAWhile(site, '/someone/p/AAA/', BLOCK_REELS, POST)).toEqual([]);
+  });
+
+  test('are not expected on a homepage that shows no posts, such as the login page', async ({ site }) => {
+    expect(await messagesAfterAWhile(site, '/', BLOCK_REELS, '<form><input /></form>')).toEqual([]);
+  });
 });

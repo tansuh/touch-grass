@@ -39,6 +39,8 @@ function browser(settings, session = new Map()) {
       },
       document: { cookie: 'x=1; ds_user_id=42', adoptedStyleSheets: [], addEventListener() {} },
       addEventListener() {},
+      setInterval() {},
+      ReactNativeWebView: { postMessage: (message) => page.messages.push(message) },
       URLSearchParams,
       MutationObserver: class {
         observe() {}
@@ -50,7 +52,7 @@ function browser(settings, session = new Map()) {
       },
     };
     context.window = context;
-    page = { context, redirect: null, css: '' };
+    page = { context, redirect: null, css: '', messages: [] };
     vm.runInNewContext(buildFilterScript(settings), context);
     return page.redirect;
   }
@@ -69,7 +71,16 @@ function browser(settings, session = new Map()) {
   }
   /** The same tab after the user changes filters. */
   const withSettings = (next) => browser(next, session);
-  return { load, push, parse, request, withSettings, css: () => page.css };
+  return {
+    load,
+    push,
+    parse,
+    request,
+    withSettings,
+    css: () => page.css,
+    context: () => page.context,
+    messages: () => page.messages,
+  };
 }
 
 test('blocks the Reels feed on load and on in-page navigation', () => {
@@ -225,6 +236,74 @@ test('turning on Reels blocking on a profile\'s Reels leaves that page', () => {
   const off = browser({ ...ALL_ON, blockReels: false });
   off.load('/someone/reels/');
   assert.equal(off.withSettings(ALL_ON).load('/someone/reels/'), '/');
+});
+
+const BOTH = { ...ALL_ON, followingOnly: true };
+const photo = (id, following) => post(id, following, { product_type: 'feed' });
+
+test('reports nothing while the feed looks as expected', () => {
+  const b = browser(BOTH);
+  b.load('/');
+  receive(b, [photo('a', true), suggested('b'), AD, CAUGHT_UP]);
+  b.request(homeRequest('x'));
+  receive(b, [post('reel', true, { product_type: 'clips' })]);
+  receive(b, []);
+  receive(b, []);
+  b.parse(JSON.stringify({ data: { [FEED]: null }, errors: [] }));
+  b.push('/someone/');
+  new (b.context().XMLHttpRequest)().send('log=pagination_source');
+  assert.deepEqual(b.messages(), []);
+});
+
+test('reports feed data that lost a field the filters need', () => {
+  const messages = (settings, edges) => {
+    const b = browser(settings);
+    b.load('/');
+    receive(b, edges);
+    return b.messages();
+  };
+  const noType = post('a', true);
+  const noFollowing = { node: { media: { id: 'a', user: { pk: '1' }, product_type: 'feed' } } };
+  const shape = ['filter-problem:feed-shape'];
+  assert.deepEqual(messages(ALL_ON, [noType]), shape);
+  assert.deepEqual(messages(ALL_ON, [noFollowing]), []);
+  assert.deepEqual(messages(BOTH, [noFollowing]), shape);
+  assert.deepEqual(messages(BOTH, [{ node: { renamed: { id: 'a' } } }]), shape);
+  assert.deepEqual(messages({ ...ALL_ON, blockReels: false }, [noType, noFollowing]), []);
+});
+
+test('reports a feed without a list of posts, once', () => {
+  const b = browser(ALL_ON);
+  b.load('/');
+  b.parse(JSON.stringify({ [FEED]: { items: [] } }));
+  b.parse(JSON.stringify({ [FEED]: { items: [] } }));
+  assert.deepEqual(b.messages(), ['filter-problem:feed-shape']);
+});
+
+test('reports suggestions that arrive because the request was not recognised', () => {
+  const b = browser(BOTH);
+  b.load('/');
+  receive(b, [CAUGHT_UP]);
+  receive(b, [suggested('a')]);
+  assert.deepEqual(b.messages(), ['filter-problem:request-shape']);
+});
+
+test('reports errors instead of hiding them, and lets the page carry on', () => {
+  const b = browser(BOTH);
+  b.load('/');
+  const context = b.context();
+  context.document.cookie = undefined;
+  assert.deepEqual(receive(b, [photo('a', true)]), { ids: 'a', more: true });
+  new context.XMLHttpRequest().send('variables=broken&x=pagination_source');
+  context.sessionStorage.getItem = context.sessionStorage.setItem = () => {
+    throw new Error('blocked');
+  };
+  b.push('/someone/');
+  assert.deepEqual(b.messages(), [
+    'filter-problem:feed-error',
+    'filter-problem:request-error',
+    'filter-problem:storage',
+  ]);
 });
 
 test('decides where links open', () => {

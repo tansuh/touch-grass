@@ -1,11 +1,11 @@
-import { useFocusEffect } from 'expo-router';
-import { useCallback, useMemo, useRef } from 'react';
-import { ActivityIndicator, Linking, StyleSheet, View } from 'react-native';
+import { useFocusEffect, useTheme } from 'expo-router';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Button, Linking, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 
 import { useFilterSettings } from '@/filters/settings';
-import { buildFilterScript } from '@/instagram/filter-script';
+import { buildFilterScript, PROBLEM_PREFIX } from '@/instagram/filter-script';
 import { INSTAGRAM_URL, whereToOpen } from '@/instagram/urls';
 
 function openInBrowser(url: string) {
@@ -17,6 +17,9 @@ export function InstagramView() {
   const script = useMemo(() => buildFilterScript(settings), [settings]);
   const webView = useRef<WebView<object>>(null);
   const loadedScript = useRef(script);
+  const { colors } = useTheme();
+  // Once dismissed, the notice stays away until the filters change or the app restarts.
+  const [notice, setNotice] = useState<'none' | 'shown' | 'dismissed'>('none');
 
   // The page keeps running while the filters are open on top of it. Changed filters only take
   // effect on a page load, so reload once when the user comes back, and only if they changed.
@@ -24,12 +27,21 @@ export function InstagramView() {
     useCallback(() => {
       if (loadedScript.current === script) return;
       loadedScript.current = script;
+      setNotice('none');
       webView.current?.reload();
     }, [script]),
   );
 
   return (
     <SafeAreaView edges={['bottom']} style={styles.fill}>
+      {notice === 'shown' && (
+        <View
+          accessibilityRole="alert"
+          style={[styles.notice, { backgroundColor: colors.card, borderColor: colors.border }]}>
+          <Text style={[styles.noticeText, { color: colors.text }]}>Filters may not be working</Text>
+          <Button title="Dismiss" color={colors.primary} onPress={() => setNotice('dismissed')} />
+        </View>
+      )}
       <WebView<object>
         ref={webView}
         source={{ uri: INSTAGRAM_URL }}
@@ -51,6 +63,11 @@ export function InstagramView() {
             );
           }
         }}
+        onMessage={({ nativeEvent: { data } }) => {
+          if (!data.startsWith(PROBLEM_PREFIX)) return;
+          console.warn('Filters may not be working', data);
+          setNotice((current) => (current === 'none' ? 'shown' : current));
+        }}
         onContentProcessDidTerminate={() => webView.current?.reload()}
         allowsBackForwardNavigationGestures
         allowsInlineMediaPlayback
@@ -68,5 +85,13 @@ export function InstagramView() {
 
 const styles = StyleSheet.create({
   fill: { flex: 1 },
+  notice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 4,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  noticeText: { flex: 1, fontSize: 15 },
   loading: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center' },
 });

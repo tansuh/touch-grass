@@ -1,24 +1,35 @@
 import type { FilterSettings } from '../filters/settings';
 
+/** Starts the messages the script sends when a filter may not be working. A short code follows. */
+export const PROBLEM_PREFIX = 'filter-problem:';
+
 /**
  * Builds the script that applies the filters inside instagram.com.
  *
  * It is a string because it runs in the web page, not in React Native. It must run before the
  * page's own scripts. Instagram changes its site often: the paths, selectors and data fields it
- * depends on are all in `classify`, `cssFor`, `filterFeed` and `useFollowingPosts`.
+ * depends on are all in `classify`, `cssFor`, `checkShape`, `filterFeed` and `useFollowingPosts`.
  */
 export function buildFilterScript(settings: FilterSettings): string {
   return `(function (settings) {
   if (window.__touchGrass || !/(^|\\.)instagram\\.com$/.test(location.hostname)) return;
 
+  // Tells the app that the filters may not be working. Send only a fixed code, never page content.
+  var reported = {};
+  function report(code) {
+    if (reported[code] || !(settings.blockReels || settings.followingOnly)) return;
+    reported[code] = true;
+    if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage('${PROBLEM_PREFIX}' + code);
+  }
+
   function read(key) {
-    try { return sessionStorage.getItem('touch-grass-' + key); } catch (e) { return null; }
+    try { return sessionStorage.getItem('touch-grass-' + key); } catch (e) { report('storage'); return null; }
   }
   function write(key, value) {
     try {
       if (value === null) sessionStorage.removeItem('touch-grass-' + key);
       else sessionStorage.setItem('touch-grass-' + key, value);
-    } catch (e) {}
+    } catch (e) { report('storage'); }
   }
 
   function classify(path) {
@@ -72,8 +83,26 @@ export function buildFilterScript(settings: FilterSettings): string {
   }
   resetFeed();
 
+  // Every post has the fields the filters read. If a whole page lacks one, Instagram changed it.
+  function checkShape(edges) {
+    var nodes = edges.map(function (edge) { return (edge && edge.node) || {}; });
+    var known = nodes.some(function (node) {
+      return node.media || node.explore_story || node.ad || node.end_of_feed_demarcator;
+    });
+    var posts = nodes.map(function (node) { return node.media; }).filter(Boolean);
+    var noFollowing = posts.every(function (media) {
+      return !media.user || !media.user.friendship_status || media.user.friendship_status.following === undefined;
+    });
+    var noType = posts.every(function (media) { return media.product_type === undefined; });
+    if ((nodes.length && !known) ||
+        (posts.length && ((settings.followingOnly && noFollowing) || (settings.blockReels && noType)))) {
+      report('feed-shape');
+    }
+  }
+
   // Removes posts from the home feed's data, so the page never draws or downloads them.
   function filterFeed(feed) {
+    checkShape(feed.edges);
     var viewer = (document.cookie.match(/(?:^|; )ds_user_id=([0-9]+)/) || [])[1];
     var hasFollowed = false;
     feed.edges = feed.edges.filter(function (edge) {
@@ -104,6 +133,8 @@ export function buildFilterScript(settings: FilterSettings): string {
     emptyPages = hasFollowed ? 0 : emptyPages + 1;
     if (settings.followingOnly && feed.page_info && emptyPages > 1) {
       feed.page_info.has_next_page = false;
+      // More suggestions arrived without a request that useFollowingPosts recognised.
+      if (!switched) report('request-shape');
     }
   }
 
@@ -112,8 +143,8 @@ export function buildFilterScript(settings: FilterSettings): string {
   function useFollowingPosts(body) {
     if (typeof body !== 'string' || body.indexOf('pagination_source') === -1) return body;
     var params = new URLSearchParams(body);
-    var variables = JSON.parse(params.get('variables'));
-    if (variables.variant !== 'home' || !variables.data) return body;
+    var variables = JSON.parse(params.get('variables') || 'null');
+    if (!variables || variables.variant !== 'home' || !variables.data) return body;
     if (!variables.after) {
       resetFeed();
       return body;
@@ -171,17 +202,20 @@ export function buildFilterScript(settings: FilterSettings): string {
 
     var send = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function (body) {
-      try { body = useFollowingPosts(body); } catch (e) {}
+      try { body = useFollowingPosts(body); } catch (e) { report('request-error'); }
       return send.call(this, body);
     };
   }
 
   var FEED_KEY = 'xdt_api__v1__feed__timeline__connection';
+  var feedSeen = false;
   function findFeeds(value) {
     if (!value || typeof value !== 'object') return;
     Object.keys(value).forEach(function (key) {
-      if (key === FEED_KEY && value[key] && Array.isArray(value[key].edges)) filterFeed(value[key]);
-      else findFeeds(value[key]);
+      if (key !== FEED_KEY || !value[key]) return findFeeds(value[key]);
+      feedSeen = true;
+      if (Array.isArray(value[key].edges)) filterFeed(value[key]);
+      else report('feed-shape');
     });
   }
 
@@ -191,10 +225,21 @@ export function buildFilterScript(settings: FilterSettings): string {
     JSON.parse = function (text) {
       var result = parse.apply(this, arguments);
       if (typeof text === 'string' && text.indexOf(FEED_KEY) !== -1) {
-        try { findFeeds(result); } catch (e) {}
+        try { findFeeds(result); } catch (e) { report('feed-error'); }
       }
       return result;
     };
+
+    // Posts on the homepage without any feed data mean that it no longer comes through here.
+    // Wait for three checks in a row, as the last page's posts can stay while the homepage loads.
+    var checks = 0;
+    var watch = setInterval(function () {
+      var posts = location.pathname === '/' &&
+        document.querySelector('article a[href*="/p/"],article a[href*="/reel/"]');
+      checks = posts ? checks + 1 : 0;
+      if (!feedSeen && checks === 3) report('feed-missing');
+      if (feedSeen || checks === 3) clearInterval(watch);
+    }, 3000);
   }
 
   function onRoute() {
