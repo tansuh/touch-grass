@@ -2,6 +2,9 @@ import type { FilterSettings } from '../filters/settings';
 
 /** Starts the messages the script sends when a filter may not be working. A short code follows. */
 export const PROBLEM_PREFIX = 'filter-problem:';
+/** The messages the script sends when a page load or navigation changes whether this is a login. */
+export const LOGIN_STARTED = 'login:yes';
+export const LOGIN_ENDED = 'login:no';
 
 /**
  * Builds the script that applies the filters inside instagram.com.
@@ -20,6 +23,17 @@ export function buildFilterScript(settings: FilterSettings): string {
     if (reported[code] || !(settings.blockReels || settings.followingOnly)) return;
     reported[code] = true;
     if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage('${PROBLEM_PREFIX}' + code);
+  }
+
+  // The app opens Facebook pages only during a login. An expired session can leave its cookie
+  // behind, so also go by the address.
+  var loggingIn = null;
+  function reportLogin() {
+    var now = !/(?:^|; )ds_user_id=[0-9]/.test(document.cookie) ||
+      /^\\/accounts\\/(login|signup|emailsignup)(\\/|$)/.test(location.pathname);
+    if (now === loggingIn) return;
+    loggingIn = now;
+    if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(now ? '${LOGIN_STARTED}' : '${LOGIN_ENDED}');
   }
 
   function read(key) {
@@ -253,6 +267,7 @@ export function buildFilterScript(settings: FilterSettings): string {
   }
 
   function onRoute() {
+    reportLogin();
     var path = location.pathname;
     if (isBlocked(path)) {
       // The saved page may be blocked too, if it was saved before the filter was turned on.

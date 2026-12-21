@@ -5,7 +5,12 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 
 import { useFilterSettings } from '@/filters/settings';
-import { buildFilterScript, PROBLEM_PREFIX } from '@/instagram/filter-script';
+import {
+  buildFilterScript,
+  LOGIN_ENDED,
+  LOGIN_STARTED,
+  PROBLEM_PREFIX,
+} from '@/instagram/filter-script';
 import { INSTAGRAM_URL, whereToOpen } from '@/instagram/urls';
 import { BRAND_GREEN } from '@/theme';
 
@@ -18,6 +23,8 @@ export function InstagramView() {
   const script = useMemo(() => buildFilterScript(settings), [settings]);
   const webView = useRef<WebView<object>>(null);
   const loadedScript = useRef(script);
+  // Until the page says otherwise, assume a login, so that one is never cut off.
+  const loggingIn = useRef(true);
   const { colors } = useTheme();
   // Once dismissed, the notice stays away until the filters change or the app restarts.
   const [notice, setNotice] = useState<'none' | 'shown' | 'dismissed'>('none');
@@ -51,12 +58,12 @@ export function InstagramView() {
         originWhitelist={['*']}
         onShouldStartLoadWithRequest={({ url, isTopFrame }) => {
           if (!isTopFrame) return true;
-          const destination = whereToOpen(url);
+          const destination = whereToOpen(url, loggingIn.current);
           if (destination === 'browser') openInBrowser(url);
           return destination === 'in-app';
         }}
         onOpenWindow={({ nativeEvent: { targetUrl } }) => {
-          const destination = whereToOpen(targetUrl);
+          const destination = whereToOpen(targetUrl, loggingIn.current);
           if (destination === 'browser') openInBrowser(targetUrl);
           if (destination === 'in-app') {
             webView.current?.injectJavaScript(
@@ -65,6 +72,9 @@ export function InstagramView() {
           }
         }}
         onMessage={({ nativeEvent: { data } }) => {
+          if (data === LOGIN_STARTED || data === LOGIN_ENDED) {
+            loggingIn.current = data === LOGIN_STARTED;
+          }
           if (!data.startsWith(PROBLEM_PREFIX)) return;
           console.warn('Filters may not be working', data);
           setNotice((current) => (current === 'none' ? 'shown' : current));

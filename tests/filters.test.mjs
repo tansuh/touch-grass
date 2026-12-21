@@ -8,7 +8,7 @@ import { whereToOpen } from '../src/instagram/urls.ts';
 const ALL_ON = { blockReels: true, allowReelsFromFriends: true, followingOnly: false };
 
 /** A minimal stand-in for the page. `load` is a full page load, `push` is in-page navigation. */
-function browser(settings, session = new Map()) {
+function browser(settings, session = new Map(), cookie = 'x=1; ds_user_id=42') {
   let page;
   function load(url) {
     const parsed = new URL(url, 'https://www.instagram.com');
@@ -37,7 +37,7 @@ function browser(settings, session = new Map()) {
           page.css = css;
         }
       },
-      document: { cookie: 'x=1; ds_user_id=42', adoptedStyleSheets: [], addEventListener() {} },
+      document: { cookie, adoptedStyleSheets: [], addEventListener() {} },
       addEventListener() {},
       setInterval() {},
       ReactNativeWebView: { postMessage: (message) => page.messages.push(message) },
@@ -79,7 +79,9 @@ function browser(settings, session = new Map()) {
     withSettings,
     css: () => page.css,
     context: () => page.context,
-    messages: () => page.messages,
+    /** What the script told the app: problems with the filters, and whether this is a login. */
+    messages: () => page.messages.filter((message) => message.startsWith('filter-problem:')),
+    login: () => page.messages.filter((message) => message.startsWith('login:')),
   };
 }
 
@@ -321,10 +323,38 @@ test('reports errors instead of hiding them, and lets the page carry on', () => 
 
 test('decides where links open', () => {
   assert.equal(whereToOpen('https://www.instagram.com/direct/inbox/'), 'in-app');
-  assert.equal(whereToOpen('https://m.facebook.com/login.php'), 'in-app');
   assert.equal(whereToOpen('https://l.instagram.com/?u=https%3A%2F%2Fexample.com'), 'browser');
   assert.equal(whereToOpen('https://notinstagram.com/'), 'browser');
   assert.equal(whereToOpen('https://instagram.com.example.com/'), 'browser');
   assert.equal(whereToOpen('instagram://user?username=x'), 'block');
   assert.equal(whereToOpen('javascript:alert(1)'), 'block');
+});
+
+test('opens Facebook in the app only during a login', () => {
+  for (const url of ['https://m.facebook.com/login.php', 'https://www.facebook.com/checkpoint/']) {
+    assert.equal(whereToOpen(url, true), 'in-app');
+    assert.equal(whereToOpen(url, false), 'browser');
+  }
+  assert.equal(whereToOpen('https://notfacebook.com/', true), 'browser');
+  assert.equal(whereToOpen('http://www.facebook.com/', true), 'browser');
+});
+
+test('tells the app whether the user is logging in', () => {
+  const off = { blockReels: false, allowReelsFromFriends: false, followingOnly: false };
+  const loggedOut = browser(off, new Map(), 'x=1');
+  loggedOut.load('/');
+  assert.deepEqual(loggedOut.login(), ['login:yes']);
+
+  // Logging in does not always load a new page.
+  loggedOut.context().document.cookie = 'x=1; ds_user_id=42';
+  loggedOut.push('/accounts/onetap/');
+  loggedOut.push('/');
+  assert.deepEqual(loggedOut.login(), ['login:yes', 'login:no']);
+
+  // An expired session can leave its cookie behind.
+  const expired = browser(off);
+  expired.load('/accounts/login/');
+  assert.deepEqual(expired.login(), ['login:yes']);
+  expired.load('/accounts/edit/');
+  assert.deepEqual(expired.login(), ['login:no']);
 });

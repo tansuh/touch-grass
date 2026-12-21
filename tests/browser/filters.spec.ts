@@ -244,7 +244,7 @@ test.describe('homepage posts without feed data', () => {
     await site.page.clock.install();
     await site.open(path, settings, body);
     await site.page.clock.runFor(30_000);
-    return site.messages;
+    return site.messages.filter((message) => message.startsWith('filter-problem:'));
   }
 
   test('are reported once', async ({ site }) => {
