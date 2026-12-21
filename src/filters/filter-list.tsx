@@ -28,7 +28,7 @@ export function FilterList({ children }: { children?: ReactNode }) {
       )}
       <FilterRow
         title="Only people I follow"
-        description="Hide suggested posts and Explore."
+        description="Hide suggested posts, ads and Explore."
         value={settings.followingOnly}
         onChange={(value) => setFilter('followingOnly', value)}
       />

@@ -37,8 +37,17 @@ function browser(settings, session = new Map()) {
           page.css = css;
         }
       },
-      document: { adoptedStyleSheets: [], addEventListener() {} },
+      document: { cookie: 'x=1; ds_user_id=42', adoptedStyleSheets: [], addEventListener() {} },
       addEventListener() {},
+      URLSearchParams,
+      MutationObserver: class {
+        observe() {}
+      },
+      XMLHttpRequest: class {
+        send(body) {
+          page.sent = body;
+        }
+      },
     };
     context.window = context;
     page = { context, redirect: null, css: '' };
@@ -50,14 +59,17 @@ function browser(settings, session = new Map()) {
     page.context.history.pushState(null, '', url);
     return page.redirect;
   }
-  function replace(url) {
-    page.redirect = null;
-    page.context.history.replaceState(null, '', url);
-    return page.redirect;
+  const parse = (text) => vm.runInContext('JSON.parse', page.context)(text);
+  /** Sends a feed request the way Instagram does and returns the variables that go out. */
+  function request(variables) {
+    new page.context.XMLHttpRequest().send(
+      new URLSearchParams({ doc_id: '1', variables: JSON.stringify(variables) }).toString(),
+    );
+    return JSON.parse(new URLSearchParams(page.sent).get('variables'));
   }
   /** The same tab after the user changes filters. */
   const withSettings = (next) => browser(next, session);
-  return { load, push, replace, withSettings, css: () => page.css };
+  return { load, push, parse, request, withSettings, css: () => page.css };
 }
 
 test('blocks the Reels feed on load and on in-page navigation', () => {
@@ -103,31 +115,94 @@ test('changes nothing when every filter is off', () => {
   assert.equal(b.css(), '');
 });
 
-test('following only uses the Following feed without looping', () => {
+const FEED = 'xdt_api__v1__feed__timeline__connection';
+const post = (id, following, extra = {}) => ({
+  node: { media: { id, user: { pk: `u-${id}`, friendship_status: { following } }, ...extra } },
+});
+const suggested = (id, extra = {}) => ({
+  node: { explore_story: { media: { id, user: { friendship_status: { following: false } }, ...extra } } },
+});
+const AD = { node: { ad: { id: 'ad' } } };
+const CAUGHT_UP = { node: { end_of_feed_demarcator: { id: 'end' } } };
+
+/** What the page gets after one response of feed data passes through the filters. */
+function receive(b, edges) {
+  const data = { deeply: [{ nested: { [FEED]: { edges, page_info: { has_next_page: true } } } }] };
+  const result = b.parse(JSON.stringify(data)).deeply[0].nested[FEED];
+  const ids = result.edges.map(
+    ({ node }) => (node.media ?? node.explore_story?.media ?? node.ad ?? node.end_of_feed_demarcator).id,
+  );
+  return { ids: ids.join(' '), more: result.page_info.has_next_page };
+}
+
+function feed(settings, edges) {
+  const b = browser(settings);
+  b.load('/');
+  return receive(b, edges);
+}
+
+const homeRequest = (after) => ({ after, variant: 'home', data: { pagination_source: 'feed_recs' } });
+
+test('following only stays on the homepage', () => {
   const b = browser({ ...ALL_ON, followingOnly: true });
-  assert.equal(b.load('/'), '/?variant=following');
-  assert.equal(b.load('/'), null, 'accepts Instagram dropping the parameter');
-  assert.equal(b.load('/?variant=following'), null);
+  assert.equal(b.load('/'), null);
   assert.equal(b.push('/someone/'), null);
-  assert.equal(b.push('/'), '/?variant=following');
+  assert.equal(b.push('/'), null);
 });
 
-test('following only cannot be left through the back arrow on the Following feed', () => {
+test('following only keeps followed, own and shared posts and removes the rest', () => {
+  const edges = [
+    post('followed', true),
+    suggested('suggested'),
+    AD,
+    post('stranger', false),
+    { node: { media: { id: 'own', user: { pk: '42', friendship_status: { following: false } } } } },
+    post('shared', false, { coauthor_producers: [{ pk: '7' }] }),
+  ];
+  const result = feed({ ...ALL_ON, followingOnly: true }, edges);
+  assert.deepEqual(result, { ids: 'followed own shared', more: true });
+});
+
+test('following only fills the homepage with followed posts instead of suggestions', () => {
   const b = browser({ ...ALL_ON, followingOnly: true });
-  b.load('/?variant=following');
-  assert.equal(b.replace('/'), null, 'accepts Instagram dropping the parameter');
-  b.load('/?variant=following');
-  assert.equal(b.push('/'), '/?variant=following');
+  b.load('/');
+  assert.deepEqual(receive(b, [post('a', true), CAUGHT_UP]), { ids: 'a end', more: true });
+  const first = b.request(homeRequest('home-position'));
+  assert.deepEqual(first, { after: null, variant: 'following', data: { pagination_source: 'following' } });
+  assert.deepEqual(receive(b, [post('a', true), post('b', true)]), { ids: 'b', more: true });
+  assert.equal(b.request(homeRequest('next-position')).after, 'next-position');
 });
 
-test('turning off following only goes back to the normal feed once', () => {
-  const on = browser({ ...ALL_ON, followingOnly: true });
-  on.load('/');
-  on.load('/?variant=following');
-  const off = on.withSettings(ALL_ON);
-  assert.equal(off.load('/?variant=following'), '/');
-  assert.equal(off.load('/'), null);
-  assert.equal(off.load('/?variant=following'), null, 'the user can still pick it themselves');
+test('reloading the homepage from the top shows its posts again', () => {
+  const b = browser({ ...ALL_ON, followingOnly: true });
+  b.load('/');
+  receive(b, [post('a', true)]);
+  b.request(homeRequest('x'));
+  assert.equal(b.request(homeRequest(null)).variant, 'home');
+  assert.deepEqual(receive(b, [post('a', true)]), { ids: 'a', more: true });
+});
+
+test('following only stops if Instagram keeps sending only suggestions', () => {
+  const b = browser({ ...ALL_ON, followingOnly: true });
+  b.load('/');
+  assert.deepEqual(receive(b, [CAUGHT_UP]), { ids: 'end', more: true });
+  assert.deepEqual(receive(b, [suggested('a'), AD]), { ids: '', more: false });
+});
+
+test('requests are left alone when following only is off', () => {
+  const b = browser(ALL_ON);
+  b.load('/');
+  assert.deepEqual(b.request(homeRequest('x')), homeRequest('x'));
+});
+
+test('a page of only followed Reels does not end the feed', () => {
+  const reel = post('reel', true, { product_type: 'clips' });
+  assert.deepEqual(feed({ ...ALL_ON, followingOnly: true }, [reel]), { ids: '', more: true });
+});
+
+test('blocking Reels alone removes only Reels from the feed', () => {
+  const edges = [post('a', true), suggested('reel', { product_type: 'clips' }), suggested('b'), AD];
+  assert.deepEqual(feed(ALL_ON, edges), { ids: 'a b ad', more: true });
 });
 
 test('turning on Reels blocking leaves the Reels feed', () => {

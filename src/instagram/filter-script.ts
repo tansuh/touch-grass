@@ -4,14 +4,12 @@ import type { FilterSettings } from '../filters/settings';
  * Builds the script that applies the filters inside instagram.com.
  *
  * It is a string because it runs in the web page, not in React Native. It must run before the
- * page's own scripts. Instagram changes its site often: the selectors and paths it depends on
- * are all in `classify` and `cssFor`.
+ * page's own scripts. Instagram changes its site often: the paths, selectors and data fields it
+ * depends on are all in `classify`, `cssFor`, `filterFeed` and `useFollowingPosts`.
  */
 export function buildFilterScript(settings: FilterSettings): string {
   return `(function (settings) {
   if (window.__touchGrass || !/(^|\\.)instagram\\.com$/.test(location.hostname)) return;
-
-  var FOLLOWING = '/?variant=following';
 
   function read(key) {
     try { return sessionStorage.getItem('touch-grass-' + key); } catch (e) { return null; }
@@ -65,36 +63,147 @@ export function buildFilterScript(settings: FilterSettings): string {
     }
   }
 
-  // how: 'load', 'pushState', 'replaceState' or 'back'.
-  function onRoute(how) {
+  // State of the home feed since it was last loaded from the top.
+  var homePosts, emptyPages, switched;
+  function resetFeed() {
+    homePosts = {};
+    emptyPages = 0;
+    switched = false;
+  }
+  resetFeed();
+
+  // Removes posts from the home feed's data, so the page never draws or downloads them.
+  function filterFeed(feed) {
+    var viewer = (document.cookie.match(/(?:^|; )ds_user_id=([0-9]+)/) || [])[1];
+    var hasFollowed = false;
+    feed.edges = feed.edges.filter(function (edge) {
+      var node = (edge && edge.node) || {};
+      // The "You're all caught up" message. If a new feed has no posts and not even this,
+      // Instagram replaces the whole homepage, stories included, with accounts to follow.
+      if (node.end_of_feed_demarcator) {
+        caughtUp = node.end_of_feed_demarcator;
+        return !switched;
+      }
+      var media = node.media || (node.explore_story && node.explore_story.media);
+      if (settings.followingOnly) {
+        // Ads and suggestions are not in node.media.
+        if (!node.media) return false;
+        var user = media.user || {};
+        var followed = !user.friendship_status || user.friendship_status.following !== false;
+        var shared = media.coauthor_producers && media.coauthor_producers.length > 0;
+        if (!followed && !shared && String(user.pk || user.id) !== viewer) return false;
+        hasFollowed = true;
+        // The Following posts start from the top, so skip those the homepage already had.
+        var id = String(media.pk || media.id);
+        if (switched && homePosts[id]) return false;
+        if (!switched) homePosts[id] = true;
+      }
+      return !(settings.blockReels && media && media.product_type === 'clips');
+    });
+    // The first page can be empty. After that, stop, or the page would keep asking for more.
+    emptyPages = hasFollowed ? 0 : emptyPages + 1;
+    if (settings.followingOnly && feed.page_info && emptyPages > 1) {
+      feed.page_info.has_next_page = false;
+    }
+  }
+
+  // After its first few posts the homepage asks for suggestions. Instagram's Following page uses
+  // the same request with a different label, so ask for that instead.
+  function useFollowingPosts(body) {
+    if (typeof body !== 'string' || body.indexOf('pagination_source') === -1) return body;
+    var params = new URLSearchParams(body);
+    var variables = JSON.parse(params.get('variables'));
+    if (variables.variant !== 'home' || !variables.data) return body;
+    if (!variables.after) {
+      resetFeed();
+      return body;
+    }
+    // The homepage's position means nothing in the Following posts. Later positions come from them.
+    if (!switched) variables.after = null;
+    switched = true;
+    variables.variant = 'following';
+    variables.data.pagination_source = 'following';
+    params.set('variables', JSON.stringify(variables));
+    return params.toString();
+  }
+
+  // Instagram puts a "Suggested posts" heading right after the "You're all caught up" message,
+  // which is wrong once followed posts come next. Find it by position, as its text is translated.
+  var caughtUp = null;
+  function hideSuggestedHeading() {
+    if (!caughtUp || !caughtUp.title || !document.body) return;
+    var squash = function (text) { return (text || '').split(' ').join(''); };
+    var message = squash(caughtUp.title) + squash(caughtUp.subtitle);
+    var texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) {
+      if (texts.currentNode.nodeValue !== caughtUp.title) continue;
+      var block = texts.currentNode.parentElement;
+      while (block.parentElement && message.indexOf(squash(block.parentElement.textContent)) !== -1) {
+        block = block.parentElement;
+      }
+      var heading = block.nextElementSibling;
+      if (heading && heading.textContent.length < 60 && !heading.querySelector('article,img,a')) {
+        heading.style.display = 'none';
+      }
+    }
+  }
+
+  if (settings.followingOnly) {
+    document.addEventListener('DOMContentLoaded', hideSuggestedHeading);
+    // Instagram only loads more after the first scroll, so a homepage with no new posts would
+    // show a spinner until touched. Nudge it by a pixel until it asks for more.
+    window.addEventListener('load', function () {
+      var tries = 0;
+      var nudge = setInterval(function () {
+        if (switched || !caughtUp || location.pathname !== '/' || ++tries > 10) clearInterval(nudge);
+        else window.scrollBy(0, 1);
+      }, 1000);
+    });
+    new MutationObserver(function (changes) {
+      if (!caughtUp) return;
+      var redrawn = changes.some(function (change) {
+        return Array.from(change.addedNodes).some(function (node) {
+          return node.textContent && node.textContent.indexOf(caughtUp.title) !== -1;
+        });
+      });
+      if (redrawn) setTimeout(hideSuggestedHeading, 0);
+    }).observe(document, { childList: true, subtree: true });
+
+    var send = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (body) {
+      try { body = useFollowingPosts(body); } catch (e) {}
+      return send.call(this, body);
+    };
+  }
+
+  var FEED_KEY = 'xdt_api__v1__feed__timeline__connection';
+  function findFeeds(value) {
+    if (!value || typeof value !== 'object') return;
+    Object.keys(value).forEach(function (key) {
+      if (key === FEED_KEY && value[key] && Array.isArray(value[key].edges)) filterFeed(value[key]);
+      else findFeeds(value[key]);
+    });
+  }
+
+  // Both the data inside the page and the data loaded while scrolling go through JSON.parse.
+  if (settings.followingOnly || settings.blockReels) {
+    var parse = JSON.parse;
+    JSON.parse = function (text) {
+      var result = parse.apply(this, arguments);
+      if (typeof text === 'string' && text.indexOf(FEED_KEY) !== -1) {
+        try { findFeeds(result); } catch (e) {}
+      }
+      return result;
+    };
+  }
+
+  function onRoute() {
     var path = location.pathname;
-    var previous = read('path');
-    var freshLoad = how === 'load';
     if (isBlocked(path)) {
       location.replace(read('safe') || '/');
       return;
     }
     var target = classify(path);
-    var isFollowing = /[?&]variant=following(&|$)/.test(location.search);
-    // The filter was turned off while on the feed that we had switched to.
-    if (!settings.followingOnly && read('forced') === '1') {
-      write('forced', null);
-      if (freshLoad && target.page === 'feed' && isFollowing) {
-        location.replace('/');
-        return;
-      }
-    }
-    if (settings.followingOnly && target.page === 'feed') {
-      // If Instagram itself drops the parameter from the feed, accept that instead of looping.
-      var dropped = freshLoad ? read('redirected') === '1' : how === 'replaceState' && previous === '/';
-      write('redirected', null);
-      if (!isFollowing && !dropped) {
-        write('redirected', '1');
-        write('forced', '1');
-        location.replace(FOLLOWING);
-        return;
-      }
-    }
     write('reel', target.page === 'reel' ? target.id : null);
     write('path', path);
     if (target.page !== 'reel') write('safe', path + location.search);
@@ -105,27 +214,22 @@ export function buildFilterScript(settings: FilterSettings): string {
     var original = history[name];
     history[name] = function () {
       var result = original.apply(this, arguments);
-      onRoute(name);
+      onRoute();
       return result;
     };
   });
-  window.addEventListener('popstate', function () { onRoute('back'); });
-  window.addEventListener('pageshow', function (event) { if (event.persisted) onRoute('back'); });
+  window.addEventListener('popstate', onRoute);
+  window.addEventListener('pageshow', function (event) { if (event.persisted) onRoute(); });
 
   document.addEventListener('click', function (event) {
     var link = event.target && event.target.closest && event.target.closest('a[href]');
     if (!link || link.hostname !== location.hostname) return;
-    var goHome = settings.followingOnly && link.pathname === '/';
-    if (!goHome && !isBlocked(link.pathname)) return;
+    if (!isBlocked(link.pathname)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (goHome) {
-      write('forced', '1');
-      location.assign(FOLLOWING);
-    }
   }, true);
 
   window.__touchGrass = true;
-  onRoute('load');
+  onRoute();
 })(${JSON.stringify(settings)}); true;`;
 }
