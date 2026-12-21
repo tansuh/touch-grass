@@ -21,6 +21,9 @@ expo-env.d.ts
 # Metro
 .metro-health-check*
 
+# Built from src/instagram/page-script.ts
+*.generated.mjs
+
 # Playwright
 test-results/
 

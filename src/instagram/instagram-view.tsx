@@ -5,12 +5,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 
 import { useFilterSettings } from '@/filters/settings';
-import {
-  buildFilterScript,
-  LOGIN_ENDED,
-  LOGIN_STARTED,
-  PROBLEM_PREFIX,
-} from '@/instagram/filter-script';
+import { buildFilterScript } from '@/instagram/filter-script';
+import { LOGIN_ENDED, LOGIN_STARTED, PROBLEM_PREFIX } from '@/instagram/messages';
 import { INSTAGRAM_URL, whereToOpen } from '@/instagram/urls';
 import { BRAND_GREEN } from '@/theme';
 

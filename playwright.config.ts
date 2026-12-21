@@ -1,5 +1,10 @@
 import { defineConfig, devices } from '@playwright/test';
 
+import { buildPageScript } from './scripts/build-page-script';
+
+// Here and not in an npm script, so that `npx playwright test` never tests an old copy.
+buildPageScript();
+
 export default defineConfig({
   testDir: 'tests/browser',
   forbidOnly: true,

@@ -83,7 +83,7 @@ GitHub runs the same checks on every push to `main` and on pull requests.
 | --- | --- |
 | `src/app` | Screens |
 | `src/filters` | Filter switches and saved settings |
-| `src/instagram/filter-script.ts` | The script that filters Instagram's pages. Start here when a filter breaks |
+| `src/instagram/page-script.ts` | The script that filters Instagram's pages. Start here when a filter breaks. Restart Metro after changing it |
 | `src/instagram/urls.ts` | Which links open in the app, in the browser or not at all |
 | `tests` | Tests for the filters and links |
 

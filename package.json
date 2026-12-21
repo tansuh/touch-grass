@@ -27,6 +27,7 @@
   "devDependencies": {
     "@playwright/test": "^1.66.1",
     "@types/react": "~19.3.0",
+    "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
     "eslint-config-expo": "~58.0.4",
     "typescript": "~6.0.3"
@@ -35,8 +36,12 @@
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
+    "build:page-script": "node scripts/build-page-script.js",
+    "prelint": "npm run build:page-script",
     "lint": "expo lint",
+    "pretypecheck": "npm run build:page-script",
     "typecheck": "tsc --noEmit",
+    "pretest": "npm run build:page-script",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "test:browser": "playwright test"
   },
