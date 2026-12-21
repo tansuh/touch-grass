@@ -18,3 +18,5 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
+      - run: npx playwright install --with-deps webkit
+      - run: npm run test:browser
