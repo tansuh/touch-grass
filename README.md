@@ -17,7 +17,7 @@ You can combine these and change them at any time with the **Filters** button.
 | **Allow reels from friends** | With Reels blocked, still opens a single reel sent to you in messages, but not the next one |
 | **Only people I follow** | Keeps your homepage and stories, but removes suggested posts, ads and Explore posts. Older posts from people you follow fill the feed instead |
 
-Planned: screen time limits for Reels and for the whole app, and Instagram on Android.
+Planned: Instagram on Android.
 
 ## Privacy
 
