@@ -1,12 +1,13 @@
 import { useFocusEffect, useTheme } from 'expo-router';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Button, Linking, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Button, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 
 import { useFilterSettings } from '@/filters/settings';
 import { buildFilterScript, PROBLEM_PREFIX } from '@/instagram/filter-script';
 import { INSTAGRAM_URL, whereToOpen } from '@/instagram/urls';
+import { BRAND_GREEN } from '@/theme';
 
 function openInBrowser(url: string) {
   Linking.openURL(url).catch((error) => console.warn('Could not open link', error));
@@ -78,6 +79,20 @@ export function InstagramView() {
             <ActivityIndicator />
           </View>
         )}
+        renderError={() => (
+          <View style={[styles.error, { backgroundColor: colors.background }]}>
+            <Text style={[styles.errorTitle, { color: colors.text }]}>Instagram did not load</Text>
+            <Text style={[styles.errorText, { color: colors.text }]}>
+              Check your internet connection and try again.
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => webView.current?.reload()}
+              style={styles.button}>
+              <Text style={styles.buttonText}>Try again</Text>
+            </Pressable>
+          </View>
+        )}
       />
     </SafeAreaView>
   );
@@ -94,4 +109,21 @@ const styles = StyleSheet.create({
   },
   noticeText: { flex: 1, fontSize: 15 },
   loading: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center' },
+  error: {
+    ...StyleSheet.absoluteFill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    padding: 24,
+  },
+  errorTitle: { fontSize: 20, fontWeight: '600' },
+  errorText: { fontSize: 15, opacity: 0.6, textAlign: 'center' },
+  button: {
+    marginTop: 16,
+    backgroundColor: BRAND_GREEN,
+    paddingHorizontal: 24,
+    paddingVertical: 14,
+    borderRadius: 12,
+  },
+  buttonText: { color: '#fff', fontSize: 17, fontWeight: '600' },
 });
