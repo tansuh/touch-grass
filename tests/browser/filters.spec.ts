@@ -34,7 +34,9 @@ class Site {
       this.loads.push(url.pathname);
       return route.fulfill({
         contentType: 'text/html',
-        body: `<!doctype html><script>${buildFilterScript(this.settings)}</script><body>${this.body}</body>`,
+        // Without the viewport tag, the page is zoomed out and Linux ignores a scroll of one pixel.
+        body: `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+          <script>${buildFilterScript(this.settings)}</script><body>${this.body}</body>`,
       });
     });
   }
