@@ -123,6 +123,15 @@ test('hides Explore posts but not search', async ({ site, page }) => {
   await expect(page.locator('.post').filter({ visible: true })).toHaveCount(2);
 });
 
+for (const path of ['/explore/tags/cats/', '/explore/search/keyword/?q=cats', '/explore/locations/1/bath/']) {
+  test(`hides posts but not search on ${path}`, async ({ site, page }) => {
+    await site.open(path, FOLLOWING_ONLY, EXPLORE);
+    await expect(page.getByPlaceholder('Search')).toBeVisible();
+    await expect(page.getByText('Account')).toBeVisible();
+    await expect(page.locator('.post').filter({ visible: true })).toHaveCount(0);
+  });
+}
+
 test('going back applies the filters for that page', async ({ site, page }) => {
   await site.open('/explore/', FOLLOWING_ONLY, EXPLORE);
   await site.push('/someone/');

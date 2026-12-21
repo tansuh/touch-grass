@@ -37,7 +37,7 @@ export function buildFilterScript(settings: FilterSettings): string {
     if (/^\\/reels\\/?$/.test(path) || /^\\/[^/]+\\/reels\\/?$/.test(path)) return { page: 'reels' };
     if (reel) return { page: 'reel', id: reel[1] };
     if (path === '/') return { page: 'feed' };
-    if (/^\\/explore\\/?$/.test(path)) return { page: 'explore' };
+    if (/^\\/explore(\\/|$)/.test(path)) return { page: 'explore' };
     if (/^\\/direct(\\/|$)/.test(path)) return { page: 'messages' };
     return { page: 'other' };
   }
@@ -59,7 +59,8 @@ export function buildFilterScript(settings: FilterSettings): string {
       if (page === 'feed') hidden.push('article:has(a[href*="/reel/"])');
       if (page !== 'messages' && page !== 'reel') hidden.push('main a[href*="/reel/"]');
     }
-    // Explore is also the search page, so hide its posts and keep the search box.
+    // Explore is also the search page, and has pages for tags and places. Hide the posts on all of
+    // them, and keep the search box and the accounts it finds.
     if (settings.followingOnly && page === 'explore') {
       hidden.push('main a[href*="/p/"]', 'main a[href*="/reel/"]');
     }
