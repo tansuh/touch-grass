@@ -28,7 +28,14 @@ Planned: screen time limits for Reels and for the whole app, and Instagram on An
 ## Limitations
 
 - This is Instagram's website, so some features of the official app are missing.
-- The filters depend on how Instagram's website works, and can break when it changes.
+- The filters depend on how Instagram's website works, and can break when it changes. The app shows a
+  notice when it can tell that they may not be working, but it cannot detect every case.
+
+## Account risk
+
+With **Only people I follow** on, Touch Grass changes some of the requests that the page sends to
+Instagram, so that it asks for posts from people you follow instead of suggestions. Instagram may not
+allow this, and it could carry some risk to your account. Use it at your own risk.
 
 ## Run it
 
@@ -64,7 +71,11 @@ which makes the build fail.
 npm run lint
 npm run typecheck
 npm test
+npx playwright install webkit   # once
+npm run test:browser
 ```
+
+The browser tests run the filter script in WebKit against stand-in pages. They never contact Instagram.
 
 GitHub runs the same checks on every push to `main` and on pull requests.
 
