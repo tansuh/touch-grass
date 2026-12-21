@@ -1,22 +1,83 @@
-# touch-grass
+<img src="assets/images/icon.png" alt="Touch Grass icon: a white lotus on green" width="96" />
 
-An iPhone and Android app for using Instagram with filters you choose and combine:
+# Touch Grass
 
-- Block Reels, with an option to still open reels sent by friends
-- Only see content from people you follow
-- Screen time limits (idea, not built)
+Use Instagram without the parts that keep you scrolling. Touch Grass opens Instagram inside the app
+and applies the filters you choose.
 
-On iPhone, the app opens straight into Instagram's website with the filters applied, and the Filters
-button changes them. Filtering on Android is not built yet.
+**Status:** early beta for iPhone. Android currently shows only the filter settings.
 
-## Development
+## Filters
 
-Needs Node 22.13+, plus Xcode for iPhone or Android Studio for Android.
+You can combine these and change them at any time with the **Filters** button.
+
+| Filter | What it does |
+| --- | --- |
+| **Block Reels** | Removes the Reels tab, and Reels from your feed |
+| **Allow reels from friends** | With Reels blocked, still opens a single reel sent to you in messages, but not the next one |
+| **Only people I follow** | Keeps your homepage and stories, but removes suggested posts, ads and Explore posts. Older posts from people you follow fill the feed instead |
+
+Planned: screen time limits for Reels and for the whole app, and Instagram on Android.
+
+## Privacy
+
+- You log in on Instagram's own website. Touch Grass does not read or store your password.
+- There is no Touch Grass server and no analytics.
+- Your filter choices are saved only on your device.
+
+## Limitations
+
+- This is Instagram's website, so some features of the official app are missing.
+- The filters depend on how Instagram's website works, and can break when it changes.
+
+## Run it
+
+You need [Node](https://nodejs.org) 22.13 or later (or 24.3 or later), Xcode and
+[CocoaPods](https://cocoapods.org).
 
 ```bash
 npm install
-npm run ios        # or: npm run android
+npm run ios
+```
+
+This builds the app, opens it in the iPhone simulator and reloads it as you edit. The first build is
+slow.
+
+### On your own iPhone
+
+1. Run `npx expo prebuild --platform ios` if there is no `ios` folder, then `pod install` inside it.
+2. Open `ios/TouchGrass.xcworkspace` in Xcode.
+3. Under **Signing & Capabilities**, choose your team. If the bundle ID is taken, change
+   `ios.bundleIdentifier` in `app.json` and run step 1 again.
+4. In **Product > Scheme > Edit Scheme > Run**, set the build configuration to **Release**, so the app
+   works without your Mac.
+5. Turn on Developer Mode on the iPhone, select it in Xcode and press Run.
+
+With a free Apple ID, the app stops opening after 7 days and needs installing again.
+
+If Xcode offers to "Update to recommended settings", skip it. It can turn on User Script Sandboxing,
+which makes the build fail.
+
+## Development
+
+```bash
 npm run lint
 npm run typecheck
 npm test
 ```
+
+GitHub runs the same checks on every push to `main` and on pull requests.
+
+| Path | Contents |
+| --- | --- |
+| `src/app` | Screens |
+| `src/filters` | Filter switches and saved settings |
+| `src/instagram/filter-script.ts` | The script that filters Instagram's pages. Start here when a filter breaks |
+| `src/instagram/urls.ts` | Which links open in the app, in the browser or not at all |
+| `tests` | Tests for the filters and links |
+
+The `ios` and `android` folders are generated and not in Git. Change `app.json` instead of editing them.
+
+## Disclaimer
+
+Touch Grass is an unofficial project. It is not affiliated with or endorsed by Instagram or Meta.
