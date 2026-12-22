@@ -35,7 +35,7 @@ type CaughtUp = { title?: string; subtitle?: string };
 type FeedNode = {
   media?: Media | null;
   explore_story?: { media?: Media | null } | null;
-  ad?: unknown;
+  ad?: { items?: (Media | null)[] | null; media?: Media | null } | null;
   end_of_feed_demarcator?: CaughtUp | null;
 };
 type Edge = { node?: FeedNode | null } | null;
@@ -160,7 +160,9 @@ export function run(settings: FilterSettings) {
         'content:"Only people I follow is on, so posts here are hidden.";' +
         'display:block;padding:48px 24px;text-align:center;opacity:.6}';
     }
-    if (page === 'feed' && keptPost) hidden.push(`article:has(a[href*="/${keptPost}/"])`);
+    if (page === 'feed') {
+      for (const code of keptPosts) hidden.push(`article:has(a[href*="/${code}/"])`);
+    }
     // Safari zooms in on a text box with smaller text when it is tapped, now that zooming is allowed.
     const inputs = 'input,textarea,[contenteditable="true"]{font-size:16px !important}';
     return (hidden.length ? hidden.join(',') + '{display:none !important}' : '') + message + inputs;
@@ -193,8 +195,9 @@ export function run(settings: FilterSettings) {
   let switched = false;
   let isFirstPage = true;
   let hasPosts = false;
-  // The code of a blocked post that is still in the page but hidden. See `filterFeed`.
-  let keptPost: string | null = null;
+  // The codes of blocked posts that are in the page but hidden. See `filterFeed`. Loading the feed
+  // again does not clear them, as the old posts stay on the page until the new ones arrive.
+  const keptPosts = new Set<string>();
   function resetFeed() {
     homePosts = {};
     homePosition = null;
@@ -202,7 +205,6 @@ export function run(settings: FilterSettings) {
     switched = false;
     isFirstPage = true;
     hasPosts = false;
-    keptPost = null;
   }
 
   // Every post has the fields the filters read. If a whole page lacks one, Instagram changed it.
@@ -255,21 +257,25 @@ export function run(settings: FilterSettings) {
         if (switched && homePosts[id]) return false;
         if (!switched) homePosts[id] = true;
       }
-      const user = media?.user;
-      if (settings.blockVerified && user?.is_verified && String(user.pk || user.id) !== viewer) {
-        return false;
+      if (settings.blockVerified) {
+        const user = (media || node.ad?.items?.[0] || node.ad?.media)?.user;
+        if (user?.is_verified && String(user.pk || user.id) !== viewer) return false;
       }
       return !(settings.blockReels && media && media.product_type === 'clips');
     });
     hasPosts ||= edges.some((edge) => !edge?.node?.end_of_feed_demarcator);
+    const codeOf = (edge: Edge) => (edge?.node?.media || edge?.node?.explore_story?.media)?.code;
+    // A post that was hidden may be allowed by now, such as after following its account.
+    for (const edge of edges) {
+      if (keptPosts.delete(codeOf(edge)!)) applyCss(classify(location.pathname).page);
+    }
     // Instagram also replaces the homepage if the filters leave nothing of its first posts. Keep one
     // of them in the data and hide it on the page.
     if (!edges.length && isFirstPage) {
-      const codeOf = (edge: Edge) => (edge?.node?.media || edge?.node?.explore_story?.media)?.code;
       const kept = feed.edges.find(codeOf);
       if (kept) {
         edges.push(kept);
-        keptPost = codeOf(kept)!;
+        keptPosts.add(codeOf(kept)!);
         applyCss(classify(location.pathname).page);
       }
     }
@@ -295,6 +301,7 @@ export function run(settings: FilterSettings) {
       resetFeed();
       return body;
     }
+    if (!settings.followingOnly) return body;
     // The homepage's position means nothing in the Following posts, also when a failed request is
     // sent again. Later positions come from the Following posts.
     if (!switched) homePosition = variables.after;
@@ -336,7 +343,8 @@ export function run(settings: FilterSettings) {
     window.addEventListener('load', () => {
       let tries = 0;
       const nudge = setInterval(() => {
-        const waiting = (settings.followingOnly && caughtUp && !switched) || (keptPost && !hasPosts);
+        const waiting =
+          (settings.followingOnly && caughtUp && !switched) || (keptPosts.size && !hasPosts);
         if (!waiting || location.pathname !== '/' || ++tries > 10) clearInterval(nudge);
         else window.scrollBy(0, 1);
       }, 1000);
@@ -353,13 +361,17 @@ export function run(settings: FilterSettings) {
       );
       if (redrawn) setTimeout(hideSuggestedHeading, 0);
     }).observe(document, { childList: true, subtree: true });
+  }
 
+  // Only people I follow changes requests. The other filters only need to know when the homepage
+  // loads again from the top.
+  if (anyFilter) {
     const send = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function (body) {
       try {
         body = requestFollowingPosts(body);
       } catch {
-        report('request-error');
+        if (settings.followingOnly) report('request-error');
       }
       return send.call(this, body);
     };
@@ -435,7 +447,11 @@ export function run(settings: FilterSettings) {
   function leave() {
     // The saved page may be blocked too, if it was saved before the filter was turned on.
     const safe = read('safe') || '/';
-    goTo(isBlocked(safe.split('?')[0]) ? '/' : safe);
+    // It may also lead straight back here, so stop returning to it if nothing is tapped in between.
+    // Instagram can change the address while this page is being left, which is not another return.
+    const returns = Number(read('returns')) + (leaving ? 0 : 1);
+    write('returns', String(returns));
+    goTo(returns > 3 || isBlocked(safe.split('?')[0]) ? '/' : safe);
   }
 
   // Instagram shows a reel without any others only when /reel/ID/ is loaded as a new page. Anywhere
@@ -735,7 +751,10 @@ export function run(settings: FilterSettings) {
     window.addEventListener(
       'click',
       (event) => {
-        tapped ||= event.isTrusted;
+        if (event.isTrusted) {
+          tapped = true;
+          write('returns', null);
+        }
         checkViewer();
       },
       true,
@@ -779,7 +798,11 @@ export function run(settings: FilterSettings) {
     const justMoved = read('path') !== path;
     write('path', path);
     // A post may turn out to be a blocked reel, so never go back to one.
-    if (target.page !== 'reel' && target.page !== 'post') write('safe', path + location.search);
+    if (target.page !== 'reel' && target.page !== 'post') {
+      // Login pages send the user on, maybe to a blocked page, so never go back to one either.
+      const sendsOn = /^\/accounts\//.test(path) || /[?&]next=/.test(location.search);
+      write('safe', sendsOn ? '/' : path + location.search);
+    }
     if (target.page === 'messages') {
       // From here a reel opens as a list again, also the same one.
       ownReel = null;

@@ -5,6 +5,10 @@ import { useColorScheme } from 'react-native';
 import { TextButton } from '@/text-button';
 import { darkTheme, lightTheme } from '@/theme';
 
+// If a link starts the app on the filters, this opens Instagram underneath, so that Done has somewhere
+// to go.
+export const unstable_settings = { anchor: 'index' };
+
 export default function RootLayout() {
   const theme = useColorScheme() === 'dark' ? darkTheme : lightTheme;
   return (
@@ -18,7 +22,7 @@ export default function RootLayout() {
           options={{
             title: 'Filters',
             presentation: 'modal',
-            headerRight: () => <TextButton title="Done" onPress={() => router.back()} />,
+            headerRight: () => <TextButton inHeader title="Done" onPress={() => router.back()} />,
           }}
         />
       </Stack>

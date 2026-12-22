@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
+import { redirectSystemPath } from '../src/app/+native-intent.ts';
 import { buildFilterScript } from '../src/instagram/filter-script.ts';
 import { whereToOpen } from '../src/instagram/urls.ts';
 
@@ -67,12 +68,15 @@ function browser(settings, session = new Map(), cookie = 'x=1; ds_user_id=42') {
     return page.redirect;
   }
   const parse = (text) => vm.runInContext('JSON.parse', page.context)(text);
+  /** Sends a request and returns the body that goes out. */
+  function send(body) {
+    new page.context.XMLHttpRequest().send(body);
+    return page.sent;
+  }
   /** Sends a feed request the way Instagram does and returns the variables that go out. */
   function request(variables) {
-    new page.context.XMLHttpRequest().send(
-      new URLSearchParams({ doc_id: '1', variables: JSON.stringify(variables) }).toString(),
-    );
-    return JSON.parse(new URLSearchParams(page.sent).get('variables'));
+    const body = new URLSearchParams({ doc_id: '1', variables: JSON.stringify(variables) });
+    return JSON.parse(new URLSearchParams(send(body.toString())).get('variables'));
   }
   /** The same tab after the user changes filters. */
   const withSettings = (next) => browser(next, session);
@@ -80,6 +84,7 @@ function browser(settings, session = new Map(), cookie = 'x=1; ds_user_id=42') {
     load,
     push,
     parse,
+    send,
     request,
     withSettings,
     css: () => page.css,
@@ -186,6 +191,21 @@ test('blocks reels from messages when that option is off', () => {
   assert.equal(b.push('/reel/AAA/'), '/direct/t/123/');
 });
 
+test('never goes back to a login page, as it may lead to a blocked page', () => {
+  for (const path of [
+    '/accounts/login/?next=/reels/',
+    '/accounts/onetap/?next=%2Freels%2F',
+    '/challenge/?next=/reels/',
+    '/accounts/login/',
+  ]) {
+    const b = browser(ALL_ON);
+    b.load(path);
+    assert.equal(b.load('/reels/'), '/', path);
+    b.load('/direct/t/123/');
+    assert.equal(b.load('/reels/'), '/direct/t/123/');
+  }
+});
+
 const clip = (code) => JSON.stringify({ items: [{ code, product_type: 'clips' }] });
 
 test('blocks a reel at the address of a post, whether its data comes first or last', () => {
@@ -246,6 +266,7 @@ const suggested = (id, extra = {}) => ({
   node: { explore_story: { media: { id, user: { friendship_status: { following: false } }, ...extra } } },
 });
 const AD = { node: { ad: { id: 'ad' } } };
+const adWith = (id, contents) => ({ node: { ad: { id, ...contents } } });
 const CAUGHT_UP = { node: { end_of_feed_demarcator: { id: 'end' } } };
 
 /** What the page gets after one response of feed data passes through the filters. */
@@ -337,8 +358,14 @@ test('a page of only followed Reels does not end the feed', () => {
 });
 
 test('blocking Reels alone removes only Reels from the feed', () => {
-  const edges = [post('a', true), suggested('reel', { product_type: 'clips' }), suggested('b'), AD];
-  assert.deepEqual(feed(ALL_ON, edges), { ids: 'a b ad', more: true });
+  const edges = [
+    post('a', true),
+    suggested('reel', { product_type: 'clips' }),
+    suggested('b'),
+    AD,
+    adWith('reel-ad', { items: [{ product_type: 'clips' }] }),
+  ];
+  assert.deepEqual(feed(ALL_ON, edges), { ids: 'a b ad reel-ad', more: true });
 });
 
 const VERIFIED = { ...ALL_ON, blockReels: false, blockVerified: true };
@@ -353,16 +380,32 @@ const by = (id, is_verified, extra = {}) => ({
   },
 });
 
-test('blocking verified accounts removes their posts, followed or suggested', () => {
+test('blocking verified accounts removes their posts and ads, followed or suggested', () => {
   const edges = [
     by('friend', false),
     by('celebrity', true),
     { node: { explore_story: by('suggested-celebrity', true).node } },
     { node: { explore_story: by('suggested', false).node } },
     AD,
+    adWith('ad-1', { items: [by('x', true).node.media] }),
+    adWith('ad-2', by('x', true).node),
+    adWith('ad-3', { items: [by('x', false).node.media] }),
   ];
-  assert.deepEqual(feed(VERIFIED, edges), { ids: 'friend suggested ad', more: true });
-  assert.equal(feed({ ...VERIFIED, blockVerified: false }, edges).ids.split(' ').length, 5);
+  assert.deepEqual(feed(VERIFIED, edges), { ids: 'friend suggested ad ad-3', more: true });
+  assert.equal(feed({ ...VERIFIED, blockVerified: false }, edges).ids.split(' ').length, 8);
+});
+
+test('ads without an account that the filters can read stay, without a notice', () => {
+  const b = browser(VERIFIED);
+  b.load('/');
+  const ads = [
+    adWith('comment', { items: [{ comments: [{ user: { pk: '7', is_verified: true } }] }] }),
+    adWith('null', { items: null }),
+    adWith('empty', { items: [] }),
+    adWith('nothing', { items: [null] }),
+  ];
+  assert.equal(receive(b, ads).ids, 'comment null empty nothing');
+  assert.deepEqual(b.messages(), []);
 });
 
 test('blocking verified accounts keeps your own posts', () => {
@@ -389,6 +432,26 @@ test('a first page with only blocked posts keeps one, or Instagram replaces the 
   assert.deepEqual(receive(b, [by('c', true)]), { ids: '', more: true });
   b.push('/p/code-a/');
   assert.doesNotMatch(b.css(), /code-a/);
+});
+
+test('refreshing the homepage keeps a post again, without changing requests', () => {
+  for (const settings of [ALL_ON, VERIFIED]) {
+    const b = browser(settings);
+    b.load('/');
+    const blocked = (id) => receive(b, [by(id, true, { product_type: 'clips' })]).ids;
+    assert.equal(blocked('a'), 'a');
+    // Writing the request again would change its %20 to a plus sign.
+    const body = (after) =>
+      `name=a%20b&variables=${encodeURIComponent(JSON.stringify(homeRequest(after)))}`;
+    assert.equal(b.send(body('x')), body('x'));
+    assert.equal(blocked('b'), '');
+    assert.equal(b.send(body(null)), body(null));
+    assert.equal(blocked('c'), 'c');
+
+    const unreadable = 'variables=broken&x=pagination_source';
+    assert.equal(b.send(unreadable), unreadable);
+    assert.deepEqual(b.messages(), []);
+  }
 });
 
 test('later pages with only blocked posts are removed completely', () => {
@@ -511,6 +574,23 @@ test('decides where links open', () => {
   );
   assert.equal(whereToOpen('market://details?id=com.instagram.android'), 'block');
   assert.equal(whereToOpen('fb://profile/1'), 'block');
+});
+
+test('links to the app open the filters or nothing in particular', () => {
+  for (const path of ['touchgrass://filters', 'touchgrass:///filters', 'touchgrass://filters?x=1']) {
+    assert.equal(redirectSystemPath({ path, initial: true }), '/filters', path);
+    assert.equal(redirectSystemPath({ path, initial: false }), '/filters', path);
+  }
+  for (const path of [
+    'touchgrass:///',
+    'touchgrass://anything',
+    'touchgrass://filters-and-more',
+    'touchgrass://_sitemap',
+    'exp+touch-grass://expo-development-client/?url=http%3A%2F%2F10.0.0.5%3A8081%2Ffilters',
+  ]) {
+    assert.equal(redirectSystemPath({ path, initial: true }), '/', path);
+    assert.equal(redirectSystemPath({ path, initial: false }), null, path);
+  }
 });
 
 test('opens Facebook in the app only during a login', () => {

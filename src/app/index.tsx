@@ -33,7 +33,9 @@ export default function HomeScreen() {
         options={{
           // iOS 26+ makes the header see-through by default, which would cover the top of the page.
           headerTransparent: false,
-          headerRight: () => <TextButton title="Filters" onPress={() => router.push('/filters')} />,
+          headerRight: () => (
+            <TextButton inHeader title="Filters" onPress={() => router.push('/filters')} />
+          ),
         }}
       />
       <InstagramView />

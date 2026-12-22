@@ -4,6 +4,7 @@ import type { FilterSettings } from '../../src/filters/settings';
 import { buildFilterScript } from '../../src/instagram/filter-script';
 
 const ORIGIN = 'https://www.instagram.com';
+const MOST_LOADS = 20;
 const OFF: FilterSettings = {
   blockReels: false,
   allowReelsFromFriends: true,
@@ -39,6 +40,8 @@ class Site {
         return route.fulfill({ json: {} });
       }
       this.loads.push(url.pathname);
+      // A page that keeps loading must fail its test, not go on until the time is up.
+      if (this.loads.length > MOST_LOADS) return route.abort();
       return route.fulfill({
         contentType: 'text/html',
         // Without the viewport tag, the page is zoomed out and Linux ignores a scroll of one pixel.
@@ -339,6 +342,46 @@ for (const path of ['/reels/AAA/', '/reel/AAA/']) {
     expect(site.loads.filter((load) => load.startsWith('/reel'))).toEqual(['/reel/AAA/']);
   });
 }
+
+/** Sends some pages on to another address as soon as they have loaded, after a click that is no tap. */
+const sendOn = (to: string) => `Page<script>
+  addEventListener('load', function () {
+    setTimeout(function () {
+      document.body.click();
+      var to = ${to};
+      if (to) location.replace(to);
+    }, 30);
+  });
+</script>`;
+
+test('a login that continues to a blocked page ends on the homepage', async ({ site, page }) => {
+  const body = sendOn(`new URLSearchParams(location.search).get('next')`);
+  await site.open('/accounts/login/?next=/reels/', NO_REELS_AT_ALL, body);
+  await page.waitForTimeout(1000);
+  expect(site.loads).toEqual(['/accounts/login/', '/reels/', '/']);
+});
+
+test('any other page that leads to a blocked reel is not returned to forever', async ({ site, page }) => {
+  await site.open('/someone/', NO_REELS_AT_ALL, sendOn(`location.pathname === '/someone/' && '/reel/AAA/'`));
+  await expect(page).toHaveURL(`${ORIGIN}/`);
+  await page.waitForTimeout(500);
+  expect(site.loads).toHaveLength(9);
+  expect(site.loads.at(-1)).toBe('/');
+});
+
+test('every blocked reel that is tapped in a chat leads back to that chat', async ({ site, page }) => {
+  // Instagram can change the address a few times while the chat is loading again.
+  const body = `<button onclick="for (let i = 0; i < 5; i++) history.pushState(null, '', '/reel/AAA/')">
+    Open</button>`;
+  await site.open('/direct/t/1/', NO_REELS_AT_ALL, body);
+  for (let taps = 1; taps <= 5; taps++) {
+    await page.getByText('Open').click();
+    await expect.poll(() => site.loads.length).toBe(taps + 1);
+    await expect(page).toHaveURL(`${ORIGIN}/direct/t/1/`);
+    await expect(page.getByText('Open')).toBeVisible();
+  }
+  expect(site.loads).toEqual(Array(6).fill('/direct/t/1/'));
+});
 
 test('comments that were loaded as a new page lead back to the reel', async ({ site, page }) => {
   await site.open('/direct/t/1/', BLOCK_REELS, 'Page');
@@ -847,6 +890,48 @@ test('loads more when the first posts are all from verified accounts', async ({ 
   await expect.poll(() => site.dataRequests).toEqual(['more']);
   await page.waitForTimeout(1500);
   expect(await page.evaluate('scrollY')).toBeLessThan(3);
+});
+
+test.describe('a blocked post that stays on the homepage', () => {
+  const by = (code: string, is_verified: boolean) => ({
+    node: { media: { id: code, code, product_type: 'feed', user: { pk: `u-${code}`, is_verified } } },
+  });
+  const data = (...edges: object[]) =>
+    JSON.stringify({ xdt_api__v1__feed__timeline__connection: { edges } });
+  const receive = (page: Page, ...edges: object[]) =>
+    page.evaluate((text) => void JSON.parse(text), data(...edges));
+  const body = `<main><p>Stories</p><article><a href="/star/p/AAA/">Post</a></article></main>
+    <script>JSON.parse('${data(by('AAA', true))}');</script>`;
+
+  /** Asks for the homepage from the top, without the page getting the reply. */
+  const refresh = (page: Page) =>
+    page.evaluate(() => {
+      const variables = { after: null, variant: 'home', data: { pagination_source: 'feed_recs' } };
+      const request = new XMLHttpRequest();
+      request.open('POST', '/graphql/query');
+      request.send(new URLSearchParams({ variables: JSON.stringify(variables) }).toString());
+    });
+
+  for (const more of [false, true]) {
+    test(`stays hidden during a refresh${more ? ', also after more posts' : ''}`, async ({ site, page }) => {
+      await site.open('/', BLOCK_VERIFIED, body);
+      if (more) await receive(page, by('BBB', true), by('CCC', false));
+      await refresh(page);
+      await site.push('/someone/');
+      await expect(page.locator('article')).toBeVisible();
+      await site.push('/');
+      await expect(page.getByText('Stories')).toBeVisible();
+      await expect(page.locator('article')).toBeHidden();
+    });
+  }
+
+  test('is shown once the filters allow it', async ({ site, page }) => {
+    await site.open('/', BLOCK_VERIFIED, body);
+    await refresh(page);
+    await expect(page.locator('article')).toBeHidden();
+    await receive(page, by('AAA', false));
+    await expect(page.locator('article')).toBeVisible();
+  });
 });
 
 test.describe('homepage posts without feed data', () => {

@@ -10,7 +10,11 @@
     "ios": {
       "icon": "./assets/app.icon",
       "bundleIdentifier": "com.tansuh.touchgrass",
-      "buildNumber": "1"
+      "buildNumber": "1",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Lets you take photos and videos to share on Instagram.",
+        "NSMicrophoneUsageDescription": "Lets you record sound for videos and voice messages on Instagram."
+      }
     },
     "android": {
       "adaptiveIcon": {

@@ -43,7 +43,7 @@ export function FilterList({ children }: { children?: ReactNode }) {
       />
       <FilterRow
         title="Block verified accounts"
-        description="Hide homepage posts from accounts with a blue tick, even if you follow them."
+        description="Hide homepage posts and ads from accounts with a blue tick, even if you follow them."
         value={settings.blockVerified}
         onChange={(value) => setFilter('blockVerified', value)}
       />

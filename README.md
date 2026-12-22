@@ -17,7 +17,7 @@ You can combine these and change them at any time with the **Filters** button.
 | **Block Reels** | Removes the Reels tab, and Reels from your feed |
 | **Allow reels from friends** | With Reels blocked, still opens a single reel sent to you in messages, but not the next one |
 | **Only people I follow** | Keeps your homepage and stories, but removes suggested posts, ads and Explore posts. Older posts from people you follow fill the feed instead |
-| **Block verified accounts** | Removes homepage posts from accounts with a blue tick, even if you follow them. Anyone can pay for a tick, so this can hide friends, and it does not hide celebrities without one |
+| **Block verified accounts** | Removes homepage posts and ads from accounts with a blue tick, even if you follow them. Anyone can pay for a tick, so this can hide friends, and it does not hide celebrities without one |
 
 ## Privacy
 
