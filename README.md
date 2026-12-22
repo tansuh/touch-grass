@@ -5,7 +5,8 @@
 Use Instagram without the parts that keep you scrolling. Touch Grass opens Instagram inside the app
 and applies the filters you choose.
 
-**Status:** early beta for iPhone. Android currently shows only the filter settings.
+**Status:** early beta for iPhone and Android. The Android version has not been tested with a real
+Instagram login yet.
 
 ## Filters
 
@@ -17,8 +18,6 @@ You can combine these and change them at any time with the **Filters** button.
 | **Allow reels from friends** | With Reels blocked, still opens a single reel sent to you in messages, but not the next one |
 | **Only people I follow** | Keeps your homepage and stories, but removes suggested posts, ads and Explore posts. Older posts from people you follow fill the feed instead |
 | **Block verified accounts** | Removes homepage posts from accounts with a blue tick, even if you follow them. Anyone can pay for a tick, so this can hide friends, and it does not hide celebrities without one |
-
-Planned: Instagram on Android.
 
 ## Privacy
 
@@ -34,6 +33,9 @@ Planned: Instagram on Android.
 - With **Block Reels** on and **Allow reels from friends** off, tapping a reel in a chat may briefly
   show a blank page and reload the chat. With both on, the reel opens on a page of its own, which also
   takes a moment to load.
+- On Android, "Log in with Facebook" probably won't work, and you cannot pull down to refresh.
+- On Android, keep **Android System WebView** updated in the Play Store. On old versions the filters
+  can start too late.
 
 ## Account risk
 
@@ -43,16 +45,17 @@ allow this, and it could carry some risk to your account. Use it at your own ris
 
 ## Run it
 
-You need [Node](https://nodejs.org) 22.13 or later (or 24.3 or later), Xcode and
-[CocoaPods](https://cocoapods.org).
+You need [Node](https://nodejs.org) 22.13 or later (or 24.3 or later). For iPhone you also need Xcode
+and [CocoaPods](https://cocoapods.org), and for Android JDK 17 and the Android SDK, which comes with
+[Android Studio](https://developer.android.com/studio).
 
 ```bash
 npm install
-npm run ios
+npm run ios       # or: npm run android
 ```
 
-This builds the app, opens it in the iPhone simulator and reloads it as you edit. The first build is
-slow.
+This builds the app, opens it in the iPhone simulator or Android emulator and reloads it as you edit.
+The first build is slow.
 
 ### On your own iPhone
 
@@ -69,17 +72,36 @@ With a free Apple ID, the app stops opening after 7 days and needs installing ag
 If Xcode offers to "Update to recommended settings", skip it. It can turn on User Script Sandboxing,
 which makes the build fail.
 
+### On your own Android phone
+
+This builds an APK that works without your computer:
+
+```bash
+npx expo prebuild --platform android
+export ANDROID_HOME=~/Library/Android/sdk
+cd android
+./gradlew :app:assembleRelease
+```
+
+Keep `--platform android`. Without it, the command also recreates the `ios` folder, and you lose your
+signing setup in Xcode.
+
+The APK is `android/app/build/outputs/apk/release/app-release.apk`. Copy it to the phone and open it, or
+run `adb install` with its path. It is signed with a debug key, so it is for your own use and not for
+the Play Store.
+
 ## Development
 
 ```bash
 npm run lint
 npm run typecheck
 npm test
-npx playwright install webkit   # once
+npx playwright install webkit chromium   # once
 npm run test:browser
 ```
 
-The browser tests run the filter script in WebKit against stand-in pages. They never contact Instagram.
+The browser tests run the filter script in WebKit (iPhone) and Chromium (Android) against stand-in
+pages. They never contact Instagram.
 
 GitHub runs the same checks on every push to `main` and on pull requests.
 
@@ -90,6 +112,7 @@ GitHub runs the same checks on every push to `main` and on pull requests.
 | `src/instagram/page-script.ts` | The script that filters Instagram's pages. Start here when a filter breaks. Restart Metro after changing it |
 | `src/instagram/urls.ts` | Which links open in the app, in the browser or not at all |
 | `tests` | Tests for the filters and links |
+| `patches` | A change to `react-native-webview` that starts the filters before Instagram's own scripts on Android. `npm install` applies it |
 
 The `ios` and `android` folders are generated and not in Git. Change `app.json` instead of editing them.
 

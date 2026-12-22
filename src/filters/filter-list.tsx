@@ -1,6 +1,7 @@
 import { useTheme } from 'expo-router';
 import type { ReactNode } from 'react';
-import { ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { Platform, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { setFilter, useFilterSettings } from '@/filters/settings';
 import { BRAND_GREEN } from '@/theme';
@@ -9,9 +10,16 @@ import { BRAND_GREEN } from '@/theme';
 export function FilterList({ children }: { children?: ReactNode }) {
   const settings = useFilterSettings();
   const { colors } = useTheme();
+  const { bottom } = useSafeAreaInsets();
 
   return (
-    <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.content}>
+    <ScrollView
+      contentInsetAdjustmentBehavior="automatic"
+      contentContainerStyle={[
+        styles.content,
+        // iPhone adds this space itself, through contentInsetAdjustmentBehavior.
+        Platform.OS === 'android' && { paddingBottom: styles.content.padding + bottom },
+      ]}>
       <Text style={[styles.heading, { color: colors.text }]}>Instagram filters</Text>
       <FilterRow
         title="Block Reels"

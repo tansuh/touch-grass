@@ -13,8 +13,8 @@ function buildPageScript() {
     write: false,
     format: 'iife',
     globalName: 'TouchGrass',
-    // The oldest iOS version that the app supports.
-    target: 'safari16.4',
+    // The oldest iOS version that the app supports, and an Android System WebView of similar age.
+    target: ['safari16.4', 'chrome105'],
   });
   const code = `// Generated from page-script.ts by scripts/build-page-script.js. Do not edit.
 export const PAGE_SCRIPT = ${JSON.stringify(outputFiles[0].text)};
