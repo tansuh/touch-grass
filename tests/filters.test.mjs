@@ -83,6 +83,7 @@ function browser(settings, session = new Map(), cookie = 'x=1; ds_user_id=42') {
     request,
     withSettings,
     css: () => page.css,
+    redirect: () => page.redirect,
     context: () => page.context,
     /** What the script told the app: problems with the filters, and whether this is a login. */
     messages: () => page.messages.filter((message) => message.startsWith('filter-problem:')),
@@ -102,9 +103,68 @@ test('blocks the Reels feed on load and on in-page navigation', () => {
 test('allows one reel from messages, but not the next one', () => {
   const b = browser(ALL_ON);
   b.load('/direct/t/123/');
-  assert.equal(b.push('/reel/AAA/'), null);
+  assert.equal(b.push('/reel/AAA/'), '/reel/AAA/');
+  assert.equal(b.push('/reels/BBB/'), '/direct/t/123/');
+  assert.equal(b.load('/reel/AAA/'), null);
   assert.equal(b.push('/reels/AAA/'), null);
   assert.equal(b.push('/reels/BBB/'), '/direct/t/123/');
+});
+
+test('opens an allowed reel on its own page, where Instagram adds no other reels', () => {
+  for (const path of ['/reel/AAA/', '/reels/AAA/', '/someone/reel/AAA/']) {
+    const b = browser(ALL_ON);
+    b.load('/direct/t/123/');
+    assert.equal(b.push(path), '/reel/AAA/', path);
+    assert.match(b.css(), /visibility:hidden/);
+    assert.equal(b.load('/reel/AAA/'), null);
+    assert.doesNotMatch(b.css(), /visibility/);
+  }
+  const b = browser(ALL_ON);
+  b.load('/direct/t/123/');
+  assert.equal(b.load('/reels/AAA/'), '/reel/AAA/');
+  b.load('/direct/t/123/');
+  assert.equal(b.load('/someone/reel/AAA/'), null);
+});
+
+test('loads the page of a reel only once, whatever address Instagram gives it', () => {
+  const b = browser(ALL_ON);
+  b.load('/direct/t/123/');
+  b.push('/reels/AAA/');
+  b.load('/reel/AAA/');
+  for (const path of ['/reels/AAA/', '/reel/AAA/', '/someone/reel/AAA/']) assert.equal(b.push(path), null);
+
+  // Instagram may answer with a redirect of its own.
+  for (const path of ['/reels/AAA/', '/p/AAA/']) {
+    b.load('/direct/t/123/');
+    assert.equal(b.push('/reels/AAA/'), '/reel/AAA/');
+    assert.equal(b.load(path), null, path);
+    assert.equal(b.push('/reels/AAA/'), null);
+  }
+});
+
+test('does not keep reloading when the page of a reel itself loads another address', () => {
+  const b = browser(ALL_ON);
+  b.load('/direct/t/123/');
+  assert.equal(b.push('/reels/AAA/'), '/reel/AAA/');
+  assert.equal(b.load('/reel/AAA/'), null);
+  assert.equal(b.load('/reels/AAA/'), null);
+  assert.equal(b.load('/reels/AAA/'), null);
+
+  // Back in the chat, the same reel and another one get their own page again.
+  for (const id of ['AAA', 'BBB']) {
+    b.load('/direct/t/123/');
+    assert.equal(b.load(`/reels/${id}/`), `/reel/${id}/`);
+    assert.equal(b.load(`/reel/${id}/`), null);
+    assert.equal(b.load(`/reels/${id}/`), null);
+  }
+});
+
+test('a reel opened again after going back to the chat gets its own page again', () => {
+  const b = browser(ALL_ON);
+  b.load('/direct/t/123/');
+  assert.equal(b.load('/reel/AAA/'), null);
+  assert.equal(b.push('/direct/t/123/'), null);
+  assert.equal(b.push('/reels/AAA/'), '/reel/AAA/');
 });
 
 test('allows a reel from messages after a full page load', () => {
@@ -124,6 +184,51 @@ test('blocks reels from messages when that option is off', () => {
   const b = browser({ ...ALL_ON, allowReelsFromFriends: false });
   b.load('/direct/t/123/');
   assert.equal(b.push('/reel/AAA/'), '/direct/t/123/');
+});
+
+const clip = (code) => JSON.stringify({ items: [{ code, product_type: 'clips' }] });
+
+test('blocks a reel at the address of a post, whether its data comes first or last', () => {
+  for (const allowReelsFromFriends of [true, false]) {
+    for (const dataFirst of [true, false]) {
+      const b = browser({ ...ALL_ON, allowReelsFromFriends });
+      /** Moves to a reel at /p/ and returns where the page was sent, if anywhere. */
+      const open = (code) => {
+        if (dataFirst) b.parse(clip(code));
+        const redirect = b.push(`/p/${code}/`);
+        if (dataFirst) return redirect;
+        assert.equal(redirect, null);
+        b.parse(clip(code));
+        return b.redirect();
+      };
+      b.load('/direct/t/123/');
+      assert.equal(open('AAA'), allowReelsFromFriends ? null : '/direct/t/123/');
+      if (allowReelsFromFriends) assert.equal(open('BBB'), '/direct/t/123/');
+    }
+  }
+});
+
+test('never blocks a photo at the address of a post', () => {
+  for (const allowReelsFromFriends of [true, false]) {
+    const b = browser({ ...ALL_ON, allowReelsFromFriends });
+    b.load('/direct/t/123/');
+    b.parse(JSON.stringify({ items: [{ code: 'PPP', product_type: 'feed' }, { code: 'RRR', product_type: 'clips' }] }));
+    assert.equal(b.push('/p/PPP/'), null);
+    assert.equal(b.push('/p/QQQ/'), null);
+    b.load('/');
+    assert.equal(b.push('/someone/p/PPP/'), null);
+  }
+});
+
+test('an allowed reel can be opened again from its comments and from a profile', () => {
+  const b = browser(ALL_ON);
+  b.load('/direct/t/123/');
+  b.load('/reel/AAA/');
+  for (const path of ['/reel/AAA/comments/', '/reel/AAA/', '/p/AAA/comments/', '/reel/AAA/', '/someone/', '/reel/AAA/']) {
+    assert.equal(b.push(path), null, path);
+  }
+  b.push('/someone/');
+  assert.equal(b.push('/reel/BBB/'), '/someone/');
 });
 
 test('changes nothing when every filter is off', () => {
@@ -314,7 +419,7 @@ test('turning on Reels blocking does not go back to a Reels page seen before', (
   off.load('/reels/');
   off.push('/reels/AAA/');
   const on = off.withSettings(ALL_ON);
-  assert.equal(on.load('/reels/AAA/'), null);
+  assert.equal(on.load('/reels/AAA/'), '/reel/AAA/');
   assert.equal(on.push('/reels/BBB/'), '/');
 });
 
@@ -399,6 +504,13 @@ test('decides where links open', () => {
   assert.equal(whereToOpen('https://instagram.com.example.com/'), 'browser');
   assert.equal(whereToOpen('instagram://user?username=x'), 'block');
   assert.equal(whereToOpen('javascript:alert(1)'), 'block');
+  // Android's own ways of opening another app.
+  assert.equal(
+    whereToOpen('intent://instagram.com/#Intent;package=com.instagram.android;end'),
+    'block',
+  );
+  assert.equal(whereToOpen('market://details?id=com.instagram.android'), 'block');
+  assert.equal(whereToOpen('fb://profile/1'), 'block');
 });
 
 test('opens Facebook in the app only during a login', () => {

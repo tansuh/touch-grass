@@ -6,7 +6,8 @@ import { LOGIN_ENDED, LOGIN_STARTED, PROBLEM_PREFIX } from './messages';
  * `scripts/build-page-script.js` turns it into a string, so restart Metro after changing it.
  *
  * Instagram changes its site often: the paths, selectors and data fields that this depends on are
- * all in `classify`, `cssFor`, `checkShape`, `filterFeed`, `requestFollowingPosts` and `allowZoom`.
+ * all in `classify`, `cssFor`, `findReels`, `findViewer`, `checkShape`, `filterFeed`,
+ * `requestFollowingPosts` and `allowZoom`.
  */
 
 declare global {
@@ -40,8 +41,23 @@ type FeedNode = {
 type Edge = { node?: FeedNode | null } | null;
 type Feed = { edges: Edge[]; page_info?: { has_next_page: boolean } | null };
 
-type Page = 'reels' | 'reel' | 'feed' | 'explore' | 'messages' | 'other';
+type Page = 'reels' | 'reel' | 'post' | 'feed' | 'explore' | 'messages' | 'other';
 
+/** A viewer that was stopped from scrolling on to other reels. */
+type Lock = {
+  box: HTMLElement;
+  video: HTMLVideoElement;
+  page: Page;
+  /** The post or reel in the address. Missing for a viewer on top of a chat. */
+  id?: string;
+  /** How many reels down the viewer was, so that it still fits after a resize. */
+  index: number;
+  /** The viewer's own inline style. */
+  overflow: [value: string, priority: string];
+  listeners: AbortController;
+};
+
+const COMMENTS_OR_LIKES = /\/(comments|liked_by)\/?$/;
 const FEED_KEY = 'xdt_api__v1__feed__timeline__connection';
 
 export function run(settings: FilterSettings) {
@@ -87,26 +103,39 @@ export function run(settings: FilterSettings) {
   }
 
   function classify(path: string): { page: Page; id?: string } {
-    const reel = path.match(/^(?:\/[^/]+)?\/reels?\/([^/]+)\/?$/);
+    const item = path.match(
+      /^(?:\/[^/]+)?\/(p|reels?)\/([^/]+)(?:\/(?:comments|liked_by))?\/?$/,
+    );
     if (/^\/reels\/?$/.test(path) || /^\/[^/]+\/reels\/?$/.test(path)) return { page: 'reels' };
-    if (reel) return { page: 'reel', id: reel[1] };
+    if (item) return { page: item[1] === 'p' ? 'post' : 'reel', id: item[2] };
     if (path === '/') return { page: 'feed' };
     if (/^\/explore(\/|$)/.test(path)) return { page: 'explore' };
     if (/^\/direct(\/|$)/.test(path)) return { page: 'messages' };
     return { page: 'other' };
   }
 
+  // Reels can also open at the address of a post. These are the codes of the reels seen in the data.
+  const reelCodes = new Set<string>();
+
   // A single reel is allowed only when opened from messages. Moving on to another reel is not.
   function isBlocked(path: string) {
     if (!settings.blockReels) return false;
     const target = classify(path);
     if (target.page === 'reels') return true;
-    if (target.page !== 'reel') return false;
+    const isReel = target.page === 'reel' || (target.page === 'post' && reelCodes.has(target.id!));
+    if (!isReel) return false;
     if (!settings.allowReelsFromFriends) return true;
-    return target.id !== read('reel') && classify(read('path') || '/').page !== 'messages';
+    return target.id !== read('reel') && !cameFromMessages();
+  }
+  function cameFromMessages() {
+    return classify(read('path') || '/').page === 'messages';
   }
 
+  // True while this page is still there because the one to go to instead is loading.
+  let leaving = false;
+
   function cssFor(page: Page) {
+    if (leaving) return 'html,html *{visibility:hidden !important}';
     const hidden: string[] = [];
     let message = '';
     if (settings.blockReels) {
@@ -346,6 +375,13 @@ export function run(settings: FilterSettings) {
     }
   }
 
+  function findReels(value: unknown) {
+    if (!value || typeof value !== 'object') return;
+    const { product_type, code } = value as Media;
+    if (product_type === 'clips' && typeof code === 'string') reelCodes.add(code);
+    for (const child of Object.values(value)) findReels(child);
+  }
+
   // Both the data inside the page and the data loaded while scrolling go through JSON.parse.
   if (anyFilter) {
     const parse = JSON.parse;
@@ -356,6 +392,15 @@ export function run(settings: FilterSettings) {
           findFeeds(result);
         } catch {
           report('feed-error');
+        }
+      }
+      if (settings.blockReels && typeof args[0] === 'string' && args[0].includes('"clips"')) {
+        try {
+          findReels(result);
+          // The post that is already open may turn out to be a reel.
+          if (!leaving && isBlocked(location.pathname)) onRoute();
+        } catch {
+          report('reel-error');
         }
       }
       return result;
@@ -374,21 +419,292 @@ export function run(settings: FilterSettings) {
     }, 3000);
   }
 
+  // Loading another page takes a moment, so hide and silence this one until then.
+  function goTo(address: string) {
+    leaving = true;
+    applyCss('other');
+    for (const video of document.querySelectorAll('video')) video.pause();
+    location.replace(address);
+  }
+
+  // Goes back to the last page that was not a post or reel.
+  function leave() {
+    // The saved page may be blocked too, if it was saved before the filter was turned on.
+    const safe = read('safe') || '/';
+    goTo(isBlocked(safe.split('?')[0]) ? '/' : safe);
+  }
+
+  // Instagram shows a reel without any others only when /reel/ID/ is loaded as a new page. Anywhere
+  // else the reel can be the first of an endless list, and scrolling that does not always change the
+  // address. This is the reel that the current page was loaded for.
+  let ownReel: string | null = null;
+  if (settings.blockReels) {
+    // Instagram may send the reel's page on to another address. Count that as its own page too, until
+    // the user is back in a chat, or this would go on forever.
+    const own = location.pathname.match(/^(?:\/[^/]+)?\/reel\/([^/]+)\/?$/);
+    ownReel = own ? own[1] : read('sent-to');
+  }
+  function needsOwnPage(path: string) {
+    const { page, id } = classify(path);
+    return settings.blockReels && page === 'reel' && id !== ownReel && !COMMENTS_OR_LIKES.test(path);
+  }
+
+  // Keeps the page on one reel, in case Instagram draws a list of them after all.
+  let lock: Lock | null = null;
+
+  function isOnScreen(element: Element) {
+    const { top, bottom, left, right } = element.getBoundingClientRect();
+    const { clientWidth, clientHeight } = document.documentElement;
+    return bottom > 0 && top < clientHeight && right > 0 && left < clientWidth;
+  }
+
+  // Whether two videos are next to or on top of each other, and not one below the other.
+  function isLevel(a: Element, b: Element) {
+    const [first, second] = [a.getBoundingClientRect(), b.getBoundingClientRect()];
+    const shared = Math.min(first.bottom, second.bottom) - Math.max(first.top, second.top);
+    return shared > first.height / 2;
+  }
+
+  const scrolls = (element: Element) =>
+    element === lock?.box || /auto|scroll/.test(getComputedStyle(element).overflowY);
+  const snaps = (element: Element) =>
+    /^(y|block|both)/.test(getComputedStyle(element).scrollSnapType);
+
+  // Instagram shows reels as a list of screen-sized videos, at their own address, at that of a post
+  // or on top of a chat. Find it by its shape, as its class names change.
+  function findViewer() {
+    const root = document.documentElement;
+    const videos = Array.from(document.querySelectorAll('video')).filter((video) => {
+      const { width, height } = video.getBoundingClientRect();
+      return width >= root.clientWidth * 0.9 && height >= root.clientHeight * 0.5;
+    });
+    // While the list moves, two can be on the screen. Take the one that fills more of it.
+    const shown = (video: Element) => {
+      const { top, bottom } = video.getBoundingClientRect();
+      return Math.min(bottom, root.clientHeight) - Math.max(top, 0);
+    };
+    const video = videos.filter(isOnScreen).sort((a, b) => shown(b) - shown(a))[0];
+    for (let box = video?.parentElement; box; box = box.parentElement) {
+      if (box === root) return snaps(root) || snaps(document.body) ? { box, video } : null;
+      // Without a style on the root, the body's scrolling is that of the whole page.
+      if (box === document.body && getComputedStyle(root).overflowY === 'visible') continue;
+      if (!scrolls(box) || box.clientHeight < root.clientHeight * 0.6) continue;
+      if (snaps(box)) return { box, video };
+      const inside = videos.filter((other) => box!.contains(other));
+      const hasMore = box.scrollHeight > box.clientHeight;
+      if (hasMore && inside.some((other) => !isLevel(video, other))) return { box, video };
+    }
+    return null;
+  }
+
+  // The height of one reel in the list. It can be less than that of the list or of the video.
+  function reelHeight(box: Element, video: Element) {
+    let reel = video;
+    for (
+      let parent = video.parentElement;
+      parent && parent !== box && parent.offsetHeight <= box.clientHeight;
+      parent = parent.parentElement
+    ) {
+      reel = parent;
+    }
+    return reel.getBoundingClientRect().height || box.clientHeight;
+  }
+
+  // Whether the user tapped anything since the page loaded.
+  let tapped = false;
+  let touch = { x: 0, y: 0 };
+
+  function lockViewer(box: HTMLElement, video: HTMLVideoElement, page: Page, id?: string) {
+    const { style } = box;
+    const listeners = new AbortController();
+    lock = {
+      box,
+      video,
+      page,
+      id,
+      index: Math.round(box.scrollTop / reelHeight(box, video)),
+      overflow: [style.getPropertyValue('overflow-y'), style.getPropertyPriority('overflow-y')],
+      listeners,
+    };
+    style.setProperty('overflow-y', 'hidden', 'important');
+
+    // Hiding the overflow does not stop everything: a swipe may have started already, and
+    // Instagram can scroll by itself. Listen only while locked, as this slows scrolling down.
+    const options = { capture: true, passive: false, signal: listeners.signal };
+    document.addEventListener('touchmove', holdTouch, options);
+    document.addEventListener('wheel', holdWheel, options);
+    document.addEventListener('keydown', holdKey, options);
+    document.addEventListener('scroll', holdPosition, options);
+    window.addEventListener('resize', holdPosition, options);
+  }
+
+  function unlockViewer() {
+    if (!lock) return;
+    lock.listeners.abort();
+    lock.box.style.setProperty('overflow-y', ...lock.overflow);
+    lock = null;
+  }
+
+  // Comments and long captions scroll inside the viewer.
+  function isInScroller(target: Element) {
+    for (
+      let element: Element | null = target;
+      element && element !== lock?.box && element !== document.body;
+      element = element.parentElement
+    ) {
+      if (element.scrollHeight > element.clientHeight && scrolls(element)) return true;
+    }
+    return false;
+  }
+
+  function holdTouch(event: TouchEvent) {
+    const target = event.target as Element;
+    // Leave pinching alone, and moving around while zoomed in.
+    if (event.touches.length !== 1 || (window.visualViewport?.scale ?? 1) > 1) return;
+    const x = Math.abs(event.touches[0].clientX - touch.x);
+    const y = Math.abs(event.touches[0].clientY - touch.y);
+    // A finger also moves a little during a tap.
+    if (y <= Math.max(x, 3)) return;
+    if (lock?.box.contains(target) && !isInScroller(target)) event.preventDefault();
+  }
+
+  function holdWheel(event: WheelEvent) {
+    const target = event.target as Element;
+    // Pinching on a trackpad arrives as a wheel with the control key.
+    if (event.ctrlKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    if (lock?.box.contains(target) && !isInScroller(target)) event.preventDefault();
+  }
+
+  function holdKey(event: KeyboardEvent) {
+    if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+      return;
+    }
+    const target = event.target as HTMLElement;
+    if (target.isContentEditable || target.closest?.('input,textarea,select')) return;
+    // The space bar also presses buttons.
+    if (event.key === ' ' && target.closest?.('button,[role="button"]')) return;
+    if (!isInScroller(target)) event.preventDefault();
+  }
+
+  function holdPosition(event: Event) {
+    if (!lock) return;
+    const { box, video, index } = lock;
+    const scroller = event.target === document ? document.documentElement : event.target;
+    if (event.type === 'scroll' && scroller !== box) return;
+    const top = index * reelHeight(box, video);
+    if (Math.abs(box.scrollTop - top) > 1) box.scrollTo({ top, behavior: 'instant' });
+  }
+
+  // Keeps a reel from a friend from moving on to the next one, and closes a reel that is not allowed
+  // but that the address did not give away. Right after a move to another page, the previous page can
+  // still be on the screen, so only keep a lock then, and do not start one or leave.
+  function checkViewer(justMoved = false) {
+    const { page, id } = classify(location.pathname);
+    // Other pages must scroll, also if Instagram draws them in the box that was locked.
+    if (page !== 'messages' && page !== 'reel' && page !== 'post') {
+      unlockViewer();
+      return;
+    }
+    if (leaving) return;
+    // The box can stay for another page, so look for the video as well.
+    const isOpen =
+      lock &&
+      isOnScreen(lock.box) &&
+      (isOnScreen(lock.video) || findViewer()?.box === lock.box);
+    if (lock && isOpen && lock.page === page && lock.id === id) {
+      // Instagram may have changed the style since.
+      lock.box.style.setProperty('overflow-y', 'hidden', 'important');
+      return;
+    }
+    const lockedBox = lock?.box;
+    unlockViewer();
+    const viewer = findViewer();
+    if (!viewer) return;
+    if (justMoved && (page === 'messages' || viewer.box !== lockedBox)) return;
+    if (settings.allowReelsFromFriends && (page !== 'post' || id === read('reel'))) {
+      lockViewer(viewer.box, viewer.video, page, id);
+    } else if (!justMoved && (page !== 'messages' || tapped)) {
+      // Leaving messages loads the same chat again. If this was not a reel after all, waiting for a
+      // tap keeps that from repeating forever.
+      leave();
+    }
+  }
+
+  if (settings.blockReels) {
+    // These are on the window, so that they run before the lock's own listeners on the document.
+    window.addEventListener(
+      'touchstart',
+      ({ touches }) => {
+        if (touches.length) touch = { x: touches[0].clientX, y: touches[0].clientY };
+        checkViewer();
+      },
+      { capture: true, passive: true },
+    );
+    // Not passive, or the page could scroll before the check. Phones only have a wheel with a mouse.
+    window.addEventListener('wheel', () => checkViewer(), { capture: true, passive: false });
+    window.addEventListener('keydown', () => checkViewer(), true);
+    window.addEventListener(
+      'click',
+      (event) => {
+        tapped ||= event.isTrusted;
+        checkViewer();
+      },
+      true,
+    );
+    for (const name of ['play', 'playing']) {
+      window.addEventListener(
+        name,
+        (event) => {
+          const video = event.target as HTMLVideoElement;
+          checkViewer();
+          const isNext =
+            lock?.box.contains(video) &&
+            lock.box.contains(lock.video) &&
+            video !== lock.video &&
+            !isLevel(lock.video, video);
+          if (leaving || isNext) video.pause();
+        },
+        true,
+      );
+    }
+  }
+
   function onRoute() {
     reportLogin();
     const path = location.pathname;
-    if (isBlocked(path)) {
-      // The saved page may be blocked too, if it was saved before the filter was turned on.
-      const safe = read('safe') || '/';
-      location.replace(isBlocked(safe.split('?')[0]) ? '/' : safe);
+    const target = classify(path);
+    // A viewer on top of a chat that only now got an address must still show the same video.
+    const movedOn =
+      target.page === 'reel' &&
+      lock &&
+      !lock.id &&
+      isOnScreen(lock.box) &&
+      !lock.box.contains(lock.video);
+    if (isBlocked(path) || movedOn) {
+      leave();
       return;
     }
-    const target = classify(path);
-    write('reel', target.id ?? null);
+    if (target.page === 'reel' || (target.page === 'post' && cameFromMessages())) {
+      write('reel', target.id!);
+    }
+    const justMoved = read('path') !== path;
     write('path', path);
-    if (target.page !== 'reel') write('safe', path + location.search);
+    // A post may turn out to be a blocked reel, so never go back to one.
+    if (target.page !== 'reel' && target.page !== 'post') write('safe', path + location.search);
+    if (target.page === 'messages') {
+      // From here a reel opens as a list again, also the same one.
+      ownReel = null;
+      write('sent-to', null);
+    }
+    if (needsOwnPage(path)) {
+      write('sent-to', target.id!);
+      goTo(`/reel/${target.id}/`);
+      return;
+    }
+    leaving = false;
     applyCss(target.page);
     allowZoom();
+    if (settings.blockReels) checkViewer(justMoved);
   }
 
   for (const name of ['pushState', 'replaceState'] as const) {
@@ -404,12 +720,20 @@ export function run(settings: FilterSettings) {
     if (event.persisted) onRoute();
   });
 
+  // Whether a link in a locked viewer opens another post or reel.
+  function leadsAway(link: HTMLAnchorElement) {
+    const { id } = classify(link.pathname);
+    if (!lock?.box.contains(link) || !id) return false;
+    // Without an address to compare with, only a link to comments or likes is surely the same reel.
+    return lock.id ? id !== lock.id : !COMMENTS_OR_LIKES.test(link.pathname);
+  }
+
   document.addEventListener(
     'click',
     (event) => {
       const link = (event.target as Element | null)?.closest?.<HTMLAnchorElement>('a[href]');
       if (!link || link.hostname !== location.hostname) return;
-      if (!isBlocked(link.pathname)) return;
+      if (!isBlocked(link.pathname) && !leadsAway(link)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
     },

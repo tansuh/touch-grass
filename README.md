@@ -31,6 +31,9 @@ Planned: Instagram on Android.
 - This is Instagram's website, so some features of the official app are missing.
 - The filters depend on how Instagram's website works, and can break when it changes. The app shows a
   notice when it can tell that they may not be working, but it cannot detect every case.
+- With **Block Reels** on and **Allow reels from friends** off, tapping a reel in a chat may briefly
+  show a blank page and reload the chat. With both on, the reel opens on a page of its own, which also
+  takes a moment to load.
 
 ## Account risk
 
