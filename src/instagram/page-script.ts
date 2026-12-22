@@ -50,8 +50,12 @@ type Lock = {
   page: Page;
   /** The post or reel in the address. Missing for a viewer on top of a chat. */
   id?: string;
-  /** How many reels down the viewer was, so that it still fits after a resize. */
-  index: number;
+  /** The first video in the box, to notice when Instagram adds a reel above it. */
+  first: Element | null;
+  /** Whether `video` is surely the reel to stay on. Until then Instagram may still scroll to it. */
+  settled: boolean;
+  /** Where that reel starts in the box. */
+  top: number;
   /** The viewer's own inline style. */
   overflow: [value: string, priority: string];
   listeners: AbortController;
@@ -462,7 +466,7 @@ export function run(settings: FilterSettings) {
   function isLevel(a: Element, b: Element) {
     const [first, second] = [a.getBoundingClientRect(), b.getBoundingClientRect()];
     const shared = Math.min(first.bottom, second.bottom) - Math.max(first.top, second.top);
-    return shared > first.height / 2;
+    return shared > Math.min(first.height, second.height) / 2;
   }
 
   const scrolls = (element: Element) =>
@@ -470,35 +474,53 @@ export function run(settings: FilterSettings) {
   const snaps = (element: Element) =>
     /^(y|block|both)/.test(getComputedStyle(element).scrollSnapType);
 
-  // Instagram shows reels as a list of screen-sized videos, at their own address, at that of a post
-  // or on top of a chat. Find it by its shape, as its class names change.
+  // Where the visible part of a box starts in the window.
+  const topOf = (box: Element) =>
+    box === document.documentElement ? 0 : box.getBoundingClientRect().top + box.clientTop;
+
+  // Instagram shows reels as a list of screen-sized slides with a video each, at their own address, at
+  // that of a post or on top of a chat. Find it by its shape, as its class names change.
   function findViewer() {
     const root = document.documentElement;
-    const videos = Array.from(document.querySelectorAll('video')).filter((video) => {
+    const videos = Array.from(document.querySelectorAll('video'));
+    const large = videos.filter((video) => {
       const { width, height } = video.getBoundingClientRect();
       return width >= root.clientWidth * 0.9 && height >= root.clientHeight * 0.5;
     });
-    // While the list moves, two can be on the screen. Take the one that fills more of it.
-    const shown = (video: Element) => {
+    const shownIn = (box: Element, video: Element) => {
       const { top, bottom } = video.getBoundingClientRect();
-      return Math.min(bottom, root.clientHeight) - Math.max(top, 0);
+      return Math.min(bottom, topOf(box) + box.clientHeight) - Math.max(top, topOf(box));
     };
-    const video = videos.filter(isOnScreen).sort((a, b) => shown(b) - shown(a))[0];
-    for (let box = video?.parentElement; box; box = box.parentElement) {
-      if (box === root) return snaps(root) || snaps(document.body) ? { box, video } : null;
-      // Without a style on the root, the body's scrolling is that of the whole page.
-      if (box === document.body && getComputedStyle(root).overflowY === 'visible') continue;
-      if (!scrolls(box) || box.clientHeight < root.clientHeight * 0.6) continue;
-      if (snaps(box)) return { box, video };
-      const inside = videos.filter((other) => box!.contains(other));
-      const hasMore = box.scrollHeight > box.clientHeight;
-      if (hasMore && inside.some((other) => !isLevel(video, other))) return { box, video };
-    }
-    return null;
+    const boxOf = (video: HTMLVideoElement) => {
+      for (let box = video.parentElement; box; box = box.parentElement) {
+        if (box === root) return snaps(root) || snaps(document.body) ? box : null;
+        // Without a style on the root, the body's scrolling is that of the whole page.
+        if (box === document.body && getComputedStyle(root).overflowY === 'visible') continue;
+        if (!scrolls(box) || box.clientHeight < root.clientHeight * 0.6) continue;
+        // The video can be low, as some reels are wide, or in a slide further down, as the first one
+        // can still be only a picture. A list of messages or stickers has smaller ones.
+        const { width, height } = video.getBoundingClientRect();
+        const isFilled = width >= box.clientWidth * 0.9 || height >= box.clientHeight * 0.75;
+        if (snaps(box) && isFilled && isOnScreen(box)) return box;
+        // Other lists can be a chat or posts, so be stricter.
+        if (!large.includes(video) || !isOnScreen(video) || shownIn(box, video) <= 0) continue;
+        const list = box;
+        const hasMore = box.scrollHeight > box.clientHeight;
+        if (hasMore && large.some((other) => list.contains(other) && !isLevel(video, other))) {
+          return box;
+        }
+      }
+      return null;
+    };
+    const viewers = videos.flatMap((video) => {
+      const box = boxOf(video);
+      return box ? { box, video, shown: shownIn(box, video) } : [];
+    });
+    return viewers.sort((a, b) => b.shown - a.shown)[0];
   }
 
-  // The height of one reel in the list. It can be less than that of the list or of the video.
-  function reelHeight(box: Element, video: Element) {
+  // The slide that a video is in. It can be shorter than the box or the video.
+  function findReel(box: Element, video: HTMLElement) {
     let reel = video;
     for (
       let parent = video.parentElement;
@@ -507,7 +529,34 @@ export function run(settings: FilterSettings) {
     ) {
       reel = parent;
     }
-    return reel.getBoundingClientRect().height || box.clientHeight;
+    return reel;
+  }
+
+  // Instagram can leave an old video hidden in the slide when it replaces it, so compare the slides too.
+  const isOtherReel = (box: Element, a: HTMLElement, b: HTMLElement) =>
+    !isLevel(a, b) && findReel(box, a) !== findReel(box, b);
+
+  const reelTop = (box: Element, video: HTMLElement) =>
+    box.scrollTop + findReel(box, video).getBoundingClientRect().top - topOf(box);
+
+  // Decides which reel to stay on: the one in the middle of the box. If that one has no video yet,
+  // wait, rather than take the next one.
+  function settle() {
+    if (!lock || (lock.settled && lock.box.contains(lock.video))) return;
+    const { box } = lock;
+    const middle = topOf(box) + box.clientHeight / 2;
+    const video = Array.from(box.querySelectorAll('video')).find((candidate) => {
+      const { top, bottom } = findReel(box, candidate).getBoundingClientRect();
+      return top <= middle && bottom > middle;
+    });
+    if (!video) return;
+    lock.video = video;
+    lock.settled = true;
+    // Another reel may have started before this one was found.
+    for (const other of box.querySelectorAll('video')) {
+      if (isOtherReel(box, video, other)) other.pause();
+    }
+    holdPosition();
   }
 
   // Whether the user tapped anything since the page loaded.
@@ -522,7 +571,9 @@ export function run(settings: FilterSettings) {
       video,
       page,
       id,
-      index: Math.round(box.scrollTop / reelHeight(box, video)),
+      first: box.querySelector('video'),
+      settled: false,
+      top: box.scrollTop,
       overflow: [style.getPropertyValue('overflow-y'), style.getPropertyPriority('overflow-y')],
       listeners,
     };
@@ -536,6 +587,15 @@ export function run(settings: FilterSettings) {
     document.addEventListener('keydown', holdKey, options);
     document.addEventListener('scroll', holdPosition, options);
     window.addEventListener('resize', holdPosition, options);
+    // Adding reels or their videos does not always scroll the box or start a video.
+    const changes = new MutationObserver(() => holdPosition());
+    changes.observe(box, { childList: true, subtree: true });
+    listeners.signal.addEventListener('abort', () => changes.disconnect());
+
+    // The reel that was opened comes first and alone. If there are more, Instagram may not have
+    // scrolled to the right one yet, so wait until the user or the end of the video would move on.
+    const others = Array.from(box.querySelectorAll('video'));
+    if (!others.some((other) => isOtherReel(box, video, other))) settle();
   }
 
   function unlockViewer() {
@@ -586,12 +646,26 @@ export function run(settings: FilterSettings) {
     if (!isInScroller(target)) event.preventDefault();
   }
 
-  function holdPosition(event: Event) {
+  function holdPosition(event?: Event) {
     if (!lock) return;
-    const { box, video, index } = lock;
-    const scroller = event.target === document ? document.documentElement : event.target;
-    if (event.type === 'scroll' && scroller !== box) return;
-    const top = index * reelHeight(box, video);
+    // On top of a chat, the reel that was tapped comes first. If Instagram adds it after the suggested
+    // ones, the list stays on those. The old first video is gone if reels were only removed.
+    const first = lock.box.querySelector('video');
+    if (!lock.settled && !lock.id && first && first !== lock.first) {
+      const isAdded = lock.box.contains(lock.first);
+      lock.first = first;
+      if (isAdded) {
+        lock.box.scrollTo({ top: 0, behavior: 'instant' });
+        settle();
+      }
+    }
+    if (!lock.settled) return;
+    const { box, video } = lock;
+    const scroller = event?.target === document ? document.documentElement : event?.target;
+    if (event?.type === 'scroll' && scroller !== box) return;
+    // Instagram can add reels above this one.
+    if (box.contains(video) && findReel(box, video).offsetHeight) lock.top = reelTop(box, video);
+    const { top } = lock;
     if (Math.abs(box.scrollTop - top) > 1) box.scrollTo({ top, behavior: 'instant' });
   }
 
@@ -614,15 +688,17 @@ export function run(settings: FilterSettings) {
     if (lock && isOpen && lock.page === page && lock.id === id) {
       // Instagram may have changed the style since.
       lock.box.style.setProperty('overflow-y', 'hidden', 'important');
+      holdPosition();
       return;
     }
-    const lockedBox = lock?.box;
+    const previous = lock;
     unlockViewer();
     const viewer = findViewer();
     if (!viewer) return;
-    if (justMoved && (page === 'messages' || viewer.box !== lockedBox)) return;
+    if (justMoved && (page === 'messages' || viewer.box !== previous?.box)) return;
     if (settings.allowReelsFromFriends && (page !== 'post' || id === read('reel'))) {
       lockViewer(viewer.box, viewer.video, page, id);
+      if (previous?.settled && previous.box === viewer.box) settle();
     } else if (!justMoved && (page !== 'messages' || tapped)) {
       // Leaving messages loads the same chat again. If this was not a reel after all, waiting for a
       // tap keeps that from repeating forever.
@@ -637,12 +713,25 @@ export function run(settings: FilterSettings) {
       ({ touches }) => {
         if (touches.length) touch = { x: touches[0].clientX, y: touches[0].clientY };
         checkViewer();
+        settle();
       },
       { capture: true, passive: true },
     );
     // Not passive, or the page could scroll before the check. Phones only have a wheel with a mouse.
-    window.addEventListener('wheel', () => checkViewer(), { capture: true, passive: false });
-    window.addEventListener('keydown', () => checkViewer(), true);
+    const checkAndSettle = () => {
+      checkViewer();
+      settle();
+    };
+    window.addEventListener('wheel', checkAndSettle, { capture: true, passive: false });
+    window.addEventListener('keydown', checkAndSettle, true);
+    window.addEventListener(
+      'ended',
+      (event) => {
+        checkViewer();
+        if (lock?.box.contains(event.target as Node)) settle();
+      },
+      true,
+    );
     window.addEventListener(
       'click',
       (event) => {
@@ -658,10 +747,10 @@ export function run(settings: FilterSettings) {
           const video = event.target as HTMLVideoElement;
           checkViewer();
           const isNext =
-            lock?.box.contains(video) &&
+            lock?.settled &&
+            lock.box.contains(video) &&
             lock.box.contains(lock.video) &&
-            video !== lock.video &&
-            !isLevel(lock.video, video);
+            isOtherReel(lock.box, lock.video, video);
           if (leaving || isNext) video.pause();
         },
         true,
@@ -676,7 +765,7 @@ export function run(settings: FilterSettings) {
     // A viewer on top of a chat that only now got an address must still show the same video.
     const movedOn =
       target.page === 'reel' &&
-      lock &&
+      lock?.settled &&
       !lock.id &&
       isOnScreen(lock.box) &&
       !lock.box.contains(lock.video);

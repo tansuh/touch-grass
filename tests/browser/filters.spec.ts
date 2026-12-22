@@ -403,6 +403,193 @@ test.describe("with the sizes of Instagram's own pages", () => {
   });
 });
 
+test.describe('the reel that was tapped in a chat', () => {
+  test.use({ viewport: { width: 402, height: 724 } });
+
+  // The list as recorded on Instagram: in a box over the chat, with the slides two levels down. The
+  // box is not as tall as the window, so the top of the next slide is inside the window.
+  const reel = (id: string, height = 654) => `
+    <div class="slide" id="slide-${id}" style="height: 654px; scroll-snap-align: start">
+      <video id="${id}" style="width: 402px; height: ${height}px; display: block"></video></div>`;
+  const wide = (id: string) => reel(id, 226);
+  const picture = (id: string) =>
+    `<div class="slide" id="slide-${id}" style="height: 654px; scroll-snap-align: start"></div>`;
+  const list = (...slides: string[]) => `
+    <div id="viewer" style="position: fixed; top: 0; width: 402px; height: 654px; overflow-y: scroll;
+      scroll-snap-type: y mandatory"><div id="slides">${slides.join('')}</div></div>`;
+
+  async function open(site: Site, page: Page, settings: FilterSettings, ...slides: string[]) {
+    await site.open('/direct/t/1/', settings, chat(list(...slides)));
+    await page.getByText('Open').click();
+  }
+  const add = (page: Page, where: 'afterbegin' | 'beforeend', ...slides: string[]) =>
+    page.evaluate(
+      ([position, html]) =>
+        document.querySelector('#slides')!.insertAdjacentHTML(position as InsertPosition, html),
+      [where, slides.join('')],
+    );
+  /** Puts the video in a slide that had only a picture. */
+  const load = (page: Page, id: string, slide: string) =>
+    page.evaluate(
+      ([selector, html]) => {
+        document.querySelector(selector)!.outerHTML = html;
+      },
+      [`#slide-${id}`, slide],
+    );
+  /** Starts a video and gives the script time to notice. */
+  async function start(page: Page, id: string) {
+    await play(page, `#${id}`);
+    await page.waitForTimeout(200);
+  }
+  /** Scrolls to a reel like Instagram's own scripts do, without a touch. */
+  const scrollTo = (page: Page, id: string) =>
+    page.evaluate((reelId) => {
+      const { offsetTop } = document.getElementById(`slide-${reelId}`)!;
+      document.querySelector('#viewer')!.scrollTo({ top: offsetTop, behavior: 'instant' });
+    }, id);
+  /** The reel that fills the list. */
+  const shown = (page: Page) =>
+    page.evaluate(() => {
+      const slides = Array.from(document.querySelectorAll('.slide'));
+      const slide = slides.find((each) => Math.abs(each.getBoundingClientRect().top) <= 1);
+      return slide?.id.replace('slide-', '');
+    });
+  /** Tries to get from the tapped reel, which is playing, to the next one. */
+  async function expectToStay(page: Page, tapped: string, next: string) {
+    await expect.poll(() => shown(page)).toBe(tapped);
+    await swipe(page, `#slide-${tapped}`);
+    expect(await shown(page)).toBe(tapped);
+    await scrollTo(page, next);
+    await expect.poll(() => shown(page)).toBe(tapped);
+    await play(page, `#${next}`);
+    await expect.poll(() => isPaused(page, `#${next}`)).toBe(true);
+    expect(await isPaused(page, `#${tapped}`)).toBe(false);
+    expect(await shown(page)).toBe(tapped);
+  }
+
+  test('stays when its video is wide, and so not as tall as the screen', async ({ site, page }) => {
+    await open(site, page, BLOCK_REELS, wide('tapped'), reel('next'), reel('last'));
+    await start(page, 'tapped');
+    await expectToStay(page, 'tapped', 'next');
+    expect(site.loads).toEqual(['/direct/t/1/']);
+  });
+
+  for (const late of [false, true]) {
+    test(`closes when it is wide and not allowed, with others ${late ? 'added later' : 'below'}`, async ({ site, page }) => {
+      const others = [reel('next'), reel('last')];
+      await open(site, page, NO_REELS_AT_ALL, wide('tapped'), ...(late ? [] : others));
+      // From inside the page, as it can close at any moment.
+      await page.evaluate((html) => {
+        document.querySelector<HTMLVideoElement>('#tapped')!.play().catch(() => {});
+        setTimeout(() => document.querySelector('#slides')?.insertAdjacentHTML('beforeend', html), 300);
+      }, late ? others.join('') : '');
+      await expect(page.locator('#viewer')).toHaveCount(0);
+      await expect(page.getByText('Open')).toBeVisible();
+      await page.waitForTimeout(500);
+      expect(site.loads).toEqual(['/direct/t/1/', '/direct/t/1/']);
+    });
+  }
+
+  test('is shown when Instagram scrolls to it past other reels', async ({ site, page }) => {
+    await open(site, page, BLOCK_REELS, reel('suggested'), reel('tapped'), reel('next'));
+    await start(page, 'suggested');
+    await scrollTo(page, 'tapped');
+    await start(page, 'tapped');
+    expect(await shown(page)).toBe('tapped');
+    expect(await isPaused(page, '#tapped')).toBe(false);
+    await expectToStay(page, 'tapped', 'next');
+  });
+
+  test('is shown when it is added above others that already play', async ({ site, page }) => {
+    await open(site, page, BLOCK_REELS, reel('next'), reel('last'));
+    await start(page, 'next');
+    await add(page, 'afterbegin', reel('tapped'));
+    // Already before it plays.
+    await expect.poll(() => shown(page)).toBe('tapped');
+    await start(page, 'tapped');
+    await expect.poll(() => isPaused(page, '#next')).toBe(true);
+    await expectToStay(page, 'tapped', 'next');
+  });
+
+  test('is still shown when Instagram adds reels above it', async ({ site, page }) => {
+    await open(site, page, BLOCK_REELS, reel('tapped'));
+    await start(page, 'tapped');
+    await add(page, 'beforeend', reel('next'));
+    await add(page, 'afterbegin', reel('above-1'), reel('above-2'));
+    await play(page, '#above-1');
+    await expectToStay(page, 'tapped', 'next');
+    await scrollTo(page, 'above-1');
+    await expect.poll(() => shown(page)).toBe('tapped');
+  });
+
+  test('is shown again when its end moves on to the next one', async ({ site, page }) => {
+    await open(site, page, BLOCK_REELS, reel('tapped'), reel('next'));
+    await start(page, 'tapped');
+    await page.evaluate(() => document.querySelector('#tapped')!.dispatchEvent(new Event('ended')));
+    await scrollTo(page, 'next');
+    await expect.poll(() => shown(page)).toBe('tapped');
+  });
+
+  test('stays while more are added, and so does the next one that is tapped', async ({ site, page }) => {
+    await open(site, page, BLOCK_REELS, reel('tapped'));
+    await start(page, 'tapped');
+    await add(page, 'beforeend', reel('more-1'), reel('more-2'));
+    await expectToStay(page, 'tapped', 'more-1');
+    await add(page, 'beforeend', ...[3, 4, 5, 6, 7, 8].map((index) => reel(`more-${index}`)));
+    await expectToStay(page, 'tapped', 'more-3');
+
+    await page.evaluate((html) => {
+      document.querySelector('#viewer')!.remove();
+      document.querySelector('template')!.innerHTML = html;
+    }, list(reel('other')));
+    await swipe(page, '#chat video');
+    expect(await scrollTop(page, '#chat')).toBeGreaterThan(50);
+    await page.getByText('Open').click();
+    await start(page, 'other');
+    await add(page, 'beforeend', reel('more-1'), reel('more-2'));
+    await expectToStay(page, 'other', 'more-1');
+    expect(site.loads).toEqual(['/direct/t/1/']);
+  });
+
+  test('is not swapped for the one next to it while it is only a picture', async ({ site, page }) => {
+    await open(site, page, BLOCK_REELS, reel('above'), picture('tapped'), reel('next'));
+    await scrollTo(page, 'tapped');
+    await swipe(page, '#slide-tapped');
+    expect(await shown(page)).toBe('tapped');
+    await load(page, 'tapped', reel('tapped'));
+    await start(page, 'tapped');
+    await expectToStay(page, 'tapped', 'next');
+  });
+
+  test('keeps playing when a second video takes over in the same slide', async ({ site, page }) => {
+    await open(site, page, BLOCK_REELS, reel('tapped'), reel('next'));
+    await start(page, 'tapped');
+    await swipe(page, '#slide-tapped');
+    await page.evaluate(() => {
+      const first = document.querySelector<HTMLVideoElement>('#tapped')!;
+      const second = first.cloneNode() as HTMLVideoElement;
+      second.id = 'second';
+      first.after(second);
+      first.style.display = 'none';
+    });
+    await start(page, 'second');
+    expect(await isPaused(page, '#second')).toBe(false);
+    await start(page, 'next');
+    expect(await isPaused(page, '#next')).toBe(true);
+    expect(await isPaused(page, '#second')).toBe(false);
+    expect(await shown(page)).toBe('tapped');
+  });
+
+  test('plays when its wide video comes after that of the next one', async ({ site, page }) => {
+    await open(site, page, BLOCK_REELS, picture('tapped'), reel('next'), reel('last'));
+    await start(page, 'next');
+    await load(page, 'tapped', wide('tapped'));
+    await start(page, 'tapped');
+    await expect.poll(() => isPaused(page, '#next')).toBe(true);
+    await expectToStay(page, 'tapped', 'next');
+  });
+});
+
 for (const [when, started] of [
   ['once it plays', true],
   ['before it plays', false],
@@ -454,6 +641,24 @@ test('the homepage scrolls when it is drawn in the box that held a reel', async 
   await swipe(page, '#post');
   expect(await scrollTop(page, '#viewer')).toBeGreaterThan(50);
   expect(site.loads).toEqual(['/direct/t/1/']);
+});
+
+test('a list in a chat that snaps, with one small video, still scrolls', async ({ site, page }) => {
+  const message = '<p style="height: 300px; margin: 0; scroll-snap-align: start">Message</p>';
+  const body = `<button>Tap</button>
+    <div id="list" style="height: 600px; overflow-y: auto; scroll-snap-type: y mandatory">
+    <video id="small" style="width: 200px; height: 300px; display: block; scroll-snap-align: start"></video>
+    ${message.repeat(8)}</div>`;
+  for (const settings of [BLOCK_REELS, NO_REELS_AT_ALL]) {
+    await site.open('/direct/t/1/', settings, body);
+    await page.getByText('Tap').click();
+    await play(page, '#small');
+    await page.waitForTimeout(200);
+    await swipe(page, '#small');
+    expect(await scrollTop(page, '#list')).toBeGreaterThan(50);
+    expect(await isPaused(page, '#small')).toBe(false);
+  }
+  expect(site.loads).toEqual(['/direct/t/1/', '/direct/t/1/']);
 });
 
 test("a friend's own full-screen video still opens in a chat", async ({ site, page }) => {
