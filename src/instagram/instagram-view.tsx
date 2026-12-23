@@ -1,6 +1,6 @@
 import { useFocusEffect, useTheme } from 'expo-router';
 import { useHeaderHeight } from 'expo-router/react-navigation';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   BackHandler,
@@ -48,6 +48,16 @@ export function InstagramView() {
     setReady(false);
     webView.current?.reload();
   }, []);
+
+  const startAgain = useCallback(() => {
+    setReady(false);
+    setWebViewKey((current) => current + 1);
+  }, []);
+
+  // The old web view can still report its history until the new one is there, so reset this then.
+  useEffect(() => {
+    canGoBack.current = false;
+  }, [webViewKey]);
 
   // The page keeps running while the filters are open on top of it. Changed filters only take
   // effect on a page load, so reload once when the user comes back, and only if they changed.
@@ -120,16 +130,18 @@ export function InstagramView() {
             console.warn('Filters may not be working', data);
             setNotice((current) => (current === 'none' ? 'shown' : current));
           }}
+          // Android does not ask about forms that a page sends, so another website can still open.
+          // Only a page that is really opening gets here. A refused link can reach
+          // onNavigationStateChange on Android. The login state may be out of date, so assume a login.
+          onLoadStart={({ nativeEvent: { url } }) => {
+            if (whereToOpen(url, true) === 'browser') startAgain();
+          }}
           onNavigationStateChange={(state) => {
             canGoBack.current = state.canGoBack;
           }}
           onContentProcessDidTerminate={reload}
           // Android cannot use a web view again after its page process has stopped.
-          onRenderProcessGone={() => {
-            canGoBack.current = false;
-            setReady(false);
-            setWebViewKey((current) => current + 1);
-          }}
+          onRenderProcessGone={startAgain}
           allowsBackForwardNavigationGestures
           allowsInlineMediaPlayback
           pullToRefreshEnabled

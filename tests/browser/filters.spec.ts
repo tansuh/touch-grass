@@ -368,6 +368,13 @@ test('a login that continues to a blocked page ends on the homepage', async ({ s
   expect(site.loads).toEqual(['/accounts/login/', '/reels/', '/']);
 });
 
+test('goes back to an address that looks like another website without leaving Instagram', async ({ site, page }) => {
+  await site.open('//evil.example/x', BLOCK_REELS, '');
+  await site.push('/reels/');
+  await expect.poll(() => site.loads).toEqual(['//evil.example/x', '//evil.example/x']);
+  expect(page.url()).toBe(`${ORIGIN}//evil.example/x`);
+});
+
 test('any other page that leads to a blocked reel is not returned to forever', async ({ site, page }) => {
   await site.open('/someone/', NO_REELS_AT_ALL, sendOn(`location.pathname === '/someone/' && '/reel/AAA/'`));
   await expect(page).toHaveURL(`${ORIGIN}/`);

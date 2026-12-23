@@ -51,7 +51,8 @@
             "usePrecompiledModules": false
           }
         }
-      ]
+      ],
+      "./plugins/with-release-signing"
     ],
     "experiments": {
       "typedRoutes": true,

@@ -76,7 +76,19 @@ which makes the build fail.
 
 ### On your own Android phone
 
-This builds an APK that works without your computer:
+First create the key that signs the app. You only do this once:
+
+```bash
+export JAVA_HOME=/path/to/jdk-17   # if Java is not on your PATH
+sh scripts/create-android-key.sh
+```
+
+This puts two files in `~/.touch-grass`, outside the project: `release.p12` is the key and
+`signing.properties` has its password. **Back up both somewhere private, and never share them.** Android
+only installs an update that is signed with the same key. If you lose them, you have to uninstall the app
+and log in again, and anyone who has them can make an update that your phone accepts.
+
+Then build an APK that works without your computer:
 
 ```bash
 npx expo prebuild --platform android
@@ -89,8 +101,12 @@ Keep `--platform android`. Without it, the command also recreates the `ios` fold
 signing setup in Xcode.
 
 The APK is `android/app/build/outputs/apk/release/app-release.apk`. Copy it to the phone and open it, or
-run `adb install` with its path. It is signed with a debug key, so it is for your own use and not for
-the Play Store.
+run `adb install` with its path. Do this only after the build says `BUILD SUCCESSFUL`, as an older APK may
+still be in that folder.
+
+Older versions were signed with a public debug key. If you have one of those, uninstall it once before
+you install the new one. You then have to log in and choose your filters again.
+The same goes for switching between this app and the one from `npm run android`, which uses the debug key.
 
 ## Development
 
@@ -114,7 +130,8 @@ GitHub runs the same checks on every push to `main` and on pull requests.
 | `src/instagram/page-script.ts` | The script that filters Instagram's pages. Start here when a filter breaks. Restart Metro after changing it |
 | `src/instagram/urls.ts` | Which links open in the app, in the browser or not at all |
 | `tests` | Tests for the filters and links |
-| `patches` | A change to `react-native-webview` that starts the filters before Instagram's own scripts on Android. `npm install` applies it |
+| `patches` | Changes to `react-native-webview` for Android: the filters start before Instagram's own scripts, and other websites stay out of the app when it is slow to answer. `npm install` applies them |
+| `plugins` | Makes Android release builds use your own key |
 
 The `ios` and `android` folders are generated and not in Git. Change `app.json` instead of editing them.
 

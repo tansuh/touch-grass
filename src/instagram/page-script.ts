@@ -596,7 +596,8 @@ export function run(settings: FilterSettings) {
     leaving = true;
     applyCss('other');
     for (const video of document.querySelectorAll('video')) video.pause();
-    location.replace(address);
+    // An address such as //example.com/ is otherwise read as another website.
+    location.replace(location.origin + address);
   }
 
   // Goes back to the last page that was not a post or reel.

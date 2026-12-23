@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
+import releaseSigning from '../plugins/with-release-signing.js';
 import { redirectSystemPath } from '../src/app/+native-intent.ts';
 import { buildFilterScript } from '../src/instagram/filter-script.ts';
 import { whereToOpen } from '../src/instagram/urls.ts';
@@ -18,12 +21,18 @@ function browser(settings, session = new Map(), cookie = 'x=1; ds_user_id=42') {
   let page;
   function load(url) {
     const parsed = new URL(url, 'https://www.instagram.com');
+    // Like a browser, `replace` and `assign` can also lead to another website.
+    const go = (to) => {
+      const next = new URL(to, `https://www.instagram.com${location.pathname}`);
+      page.redirect = next.origin === location.origin ? next.pathname + next.search : next.href;
+    };
     const location = {
+      origin: parsed.origin,
       hostname: parsed.hostname,
       pathname: parsed.pathname,
       search: parsed.search,
-      replace: (to) => (page.redirect = to),
-      assign: (to) => (page.redirect = to),
+      replace: go,
+      assign: go,
     };
     const setUrl = (_state, _title, to) => {
       const next = new URL(to, `https://www.instagram.com${location.pathname}`);
@@ -204,6 +213,12 @@ test('never goes back to a login page, as it may lead to a blocked page', () => 
     b.load('/direct/t/123/');
     assert.equal(b.load('/reels/'), '/direct/t/123/');
   }
+});
+
+test('goes back to an address that looks like another website without leaving Instagram', () => {
+  const b = browser(ALL_ON);
+  b.load('https://www.instagram.com//evil.example/x');
+  assert.equal(b.push('/reels/'), '//evil.example/x');
 });
 
 const clip = (code) => JSON.stringify({ items: [{ code, product_type: 'clips' }] });
@@ -646,6 +661,48 @@ test('decides where links open', () => {
   );
   assert.equal(whereToOpen('market://details?id=com.instagram.android'), 'block');
   assert.equal(whereToOpen('fb://profile/1'), 'block');
+  // Only 'browser' makes the app start again, so an empty page or an error page must not give that.
+  for (const url of ['', 'chrome-error://chromewebdata/', 'data:text/html,x', 'blob:https://www.instagram.com/x']) {
+    assert.equal(whereToOpen(url, true), 'block', url);
+  }
+  assert.equal(whereToOpen('about:blank', true), 'in-app');
+  assert.equal(whereToOpen('http://www.instagram.com/'), 'browser');
+  assert.equal(whereToOpen('http://www.instagram.com/', true), 'browser');
+});
+
+test('opens no other website in the app on Android when the app is slow to answer', () => {
+  const patch = readFileSync('patches/react-native-webview+14.0.1.patch', 'utf8');
+  const [, pattern] = patch.match(/^\+.*url\.matches\(("[^"]+")\)/m);
+  // Java's `matches` looks at the whole text.
+  const allowed = new RegExp(`^(?:${JSON.parse(pattern)})$`);
+  for (const url of [
+    'https://www.instagram.com/',
+    'https://www.instagram.com/reel/AAA/?next=https://evil.example/',
+    'https://instagram.com/accounts/login/',
+    'https://www.facebook.com/login.php?next=x',
+    'https://m.facebook.com/',
+  ]) {
+    assert.ok(allowed.test(url), url);
+    assert.equal(whereToOpen(url, true), 'in-app', url);
+  }
+  for (const url of [
+    'https://evil.example/',
+    'https://evil.example/www.instagram.com/',
+    'https://evil.example/?https://www.instagram.com/',
+    'https://notinstagram.com/',
+    'https://www.instagram.com.evil.example/',
+    'https://www.instagram.com@evil.example/',
+    'https://evil.example#.instagram.com/',
+    'https://wwwxinstagram.com/',
+    'https://l.instagram.com/?u=https://evil.example/',
+    'http://www.instagram.com/',
+    'instagram://user?username=x',
+    'javascript:alert(1)',
+    '',
+  ]) {
+    assert.ok(!allowed.test(url), url);
+    assert.notEqual(whereToOpen(url, true), 'in-app', url);
+  }
 });
 
 test('links to the app open the filters or nothing in particular', () => {
@@ -692,4 +749,30 @@ test('tells the app whether the user is logging in', () => {
   assert.deepEqual(expired.login(), ['login:yes']);
   expired.load('/accounts/edit/');
   assert.deepEqual(expired.login(), ['login:no']);
+});
+
+test('signs Android release builds with the key of the user, and debug builds with the debug key', () => {
+  const { addReleaseSigning } = releaseSigning;
+  assert.ok(JSON.parse(readFileSync('app.json', 'utf8')).expo.plugins.includes('./plugins/with-release-signing'));
+  const template = execFileSync(
+    'tar',
+    ['-xzOf', 'node_modules/expo/template.tgz', 'package/android/app/build.gradle'],
+    { encoding: 'utf8' },
+  );
+  const signed = addReleaseSigning(template);
+  const buildTypes = signed.slice(signed.indexOf('buildTypes {'));
+  assert.deepEqual(buildTypes.match(/\w+ \{|signingConfigs\.\w+/g).slice(0, 5), [
+    'buildTypes {',
+    'debug {',
+    'signingConfigs.debug',
+    'release {',
+    'signingConfigs.release',
+  ]);
+  // Without a key, a release build must stop and not fall back to another one.
+  assert.match(signed, /if \(!hasReleaseKey && .+\) \{\s+throw new GradleException\("There is no key/);
+  assert.equal(addReleaseSigning(signed), signed);
+  assert.throws(() => addReleaseSigning(''), /with-release-signing/);
+  assert.throws(() => addReleaseSigning(template.replace('// Caution!', '//')), /with-release-signing/);
+  // Two places to change are as unexpected as none.
+  assert.throws(() => addReleaseSigning(template + template), /with-release-signing/);
 });
