@@ -6,3 +6,6 @@ export const PROBLEM_PREFIX = 'filter-problem:';
 /** Sent when a page load or navigation changes whether the user is logging in. */
 export const LOGIN_STARTED = 'login:yes';
 export const LOGIN_ENDED = 'login:no';
+
+/** Sent once per page load, when the page can be used but may still be loading pictures. */
+export const PAGE_READY = 'page:ready';

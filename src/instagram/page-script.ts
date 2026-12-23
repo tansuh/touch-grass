@@ -1,5 +1,5 @@
 import type { FilterSettings } from '../filters/settings';
-import { LOGIN_ENDED, LOGIN_STARTED, PROBLEM_PREFIX } from './messages';
+import { LOGIN_ENDED, LOGIN_STARTED, PAGE_READY, PROBLEM_PREFIX } from './messages';
 
 /*
  * This file runs inside instagram.com, before the page's own scripts, and not in React Native.
@@ -62,6 +62,12 @@ type Lock = {
 };
 
 const COMMENTS_OR_LIKES = /\/(comments|liked_by)\/?$/;
+/** How many pages of only blocked posts in a row to load before the feed ends. */
+const MOST_BLOCKED_PAGES = 10;
+/** How often to try to make Instagram load more without getting anything. See `nudge`. */
+const MOST_NUDGES = 20;
+/** How often to do that in total until the user touches the page, whatever Instagram answers. */
+const MOST_NUDGES_UNTOUCHED = 30;
 const FEED_KEY = 'xdt_api__v1__feed__timeline__connection';
 
 export function run(settings: FilterSettings) {
@@ -161,7 +167,31 @@ export function run(settings: FilterSettings) {
         'display:block;padding:48px 24px;text-align:center;opacity:.6}';
     }
     if (page === 'feed') {
-      for (const code of keptPosts) hidden.push(`article:has(a[href*="/${code}/"])`);
+      const kept = `article:has(${Array.from(keptPosts, (code) => `a[href*="/${code}/"]`).join()})`;
+      if (keptPosts.size) hidden.push(kept);
+      // With nothing else to see, the kept post says so, or pushes the spinner away. See `nudge`.
+      // Style all of them, as the page may not use the reply with the last one.
+      if (keptPosts.size && !hasPosts && (ended || nudging)) {
+        message =
+          `${kept}{display:block !important;height:${ended ? 'auto' : '500vh'} !important}` +
+          `${kept}>*{display:none !important}`;
+        if (ended) {
+          message +=
+            `${kept}::before{content:"No posts to show. Your filters hide the latest ones.";` +
+            'display:block;padding:48px 24px;text-align:center;opacity:.6}';
+        }
+      }
+      if (nudging) {
+        // A page that fits on the screen cannot scroll.
+        message += 'html{min-height:200vh !important}';
+        // With posts to see, push the spinner away below the last one, so that no post moves.
+        // Otherwise move the spinner itself, also with a kept post, as an ad's link may lack its code.
+        if (hasPosts && lastPost) {
+          message += `article:has(a[href*="/${lastPost}/"]){margin-bottom:500vh !important}`;
+        } else {
+          message += 'main [role="progressbar"]{position:relative !important;top:500vh !important}';
+        }
+      }
     }
     // Safari zooms in on a text box with smaller text when it is tapped, now that zooming is allowed.
     const inputs = 'input,textarea,[contenteditable="true"]{font-size:16px !important}';
@@ -177,10 +207,17 @@ export function run(settings: FilterSettings) {
     }
   }
   document.addEventListener('DOMContentLoaded', allowZoom);
+  document.addEventListener('DOMContentLoaded', () => {
+    window.ReactNativeWebView?.postMessage(PAGE_READY);
+  });
 
   const sheet = new CSSStyleSheet();
+  let applied = '';
   function applyCss(page: Page) {
-    sheet.replaceSync(cssFor(page));
+    // Replacing the styles makes the browser style the whole page again, also if they are the same.
+    const css = cssFor(page);
+    if (css !== applied) sheet.replaceSync(css);
+    applied = css;
     const sheets = Array.from(document.adoptedStyleSheets);
     if (!sheets.includes(sheet)) document.adoptedStyleSheets = [...sheets, sheet];
   }
@@ -193,18 +230,56 @@ export function run(settings: FilterSettings) {
   let homePosition: string | null = null;
   let emptyPages = 0;
   let switched = false;
-  let isFirstPage = true;
   let hasPosts = false;
+  // The code of the post at the end of the list, if that is a post with a code.
+  let lastPost: string | undefined;
+  // Whether a blocked post was kept because there was nothing else.
+  let hasKept = false;
+  // Pages in a row that added nothing to see.
+  let blockedPages = 0;
+  let ended = false;
+  // Whether to make Instagram load more without waiting for the user. See `nudge`.
+  let waiting: 'no' | 'if-short' | 'yes' = 'no';
+  // Whether the next feed data starts the feed from the top. What is on the page stays until then.
+  let restarted = true;
+  // Requests for the feed from the top whose replies the page has not read yet.
+  let topRequests: XMLHttpRequest[] = [];
   // The codes of blocked posts that are in the page but hidden. See `filterFeed`. Loading the feed
   // again does not clear them, as the old posts stay on the page until the new ones arrive.
   const keptPosts = new Set<string>();
+
+  // Nudges and feed requests since the last feed data arrived.
+  let nudges = 0;
+  // Nudges because the posts did not fill the screen. New posts do not start this count again.
+  let shortNudges = 0;
+  // Nudges since the user last touched the page. Only a touch, wheel or key starts this again.
+  let untouchedNudges = 0;
+  let nextNudge = 0;
+  // Until when Instagram may start the feed again by itself after a reply.
+  let settlesAt = 0;
+  let nudging = false;
+  let nudgeTimer = 0;
+  let lastMoved = 0;
+
   function resetFeed() {
     homePosts = {};
     homePosition = null;
     emptyPages = 0;
     switched = false;
-    isFirstPage = true;
     hasPosts = false;
+    hasKept = false;
+  }
+
+  const isLoading = ({ readyState }: XMLHttpRequest) => readyState > 0 && readyState < 4;
+
+  // The page can ask for more posts while the feed is loading from the top, and either reply can be
+  // first, so look for the data in the reply. If that cannot be read, go by the order.
+  function hasText(request: XMLHttpRequest, text: string) {
+    try {
+      return request.responseText?.includes(text) ?? true;
+    } catch {
+      return true;
+    }
   }
 
   // Every post has the fields the filters read. If a whole page lacks one, Instagram changed it.
@@ -231,10 +306,19 @@ export function run(settings: FilterSettings) {
   }
 
   // Removes posts from the home feed's data, so the page never draws or downloads them.
-  function filterFeed(feed: Feed) {
+  function filterFeed(feed: Feed, text: string) {
     checkShape(feed.edges);
+    const answered = topRequests.find((request) => hasText(request, text));
+    if (answered) {
+      topRequests = topRequests.filter((request) => request !== answered);
+      restarted = true;
+    }
+    if (restarted) resetFeed();
     const viewer = (document.cookie.match(/(?:^|; )ds_user_id=([0-9]+)/) || [])[1];
     let hasFollowed = false;
+    // Posts of ads that stay in the data, but that the page hides because they are Reels.
+    const hiddenAds: Media[] = [];
+    const adPostOf = (edge: Edge) => edge?.node?.ad?.items?.[0] || edge?.node?.ad?.media;
     const edges = feed.edges.filter((edge) => {
       const node = edge?.node || {};
       // If a new feed has no posts and not even the "You're all caught up" message, Instagram
@@ -257,30 +341,36 @@ export function run(settings: FilterSettings) {
         if (switched && homePosts[id]) return false;
         if (!switched) homePosts[id] = true;
       }
+      const post = media || adPostOf(edge);
       if (settings.blockVerified) {
-        const user = (media || node.ad?.items?.[0] || node.ad?.media)?.user;
+        const user = post?.user;
         if (user?.is_verified && String(user.pk || user.id) !== viewer) return false;
       }
-      return !(settings.blockReels && media && media.product_type === 'clips');
+      if (!settings.blockReels || post?.product_type !== 'clips') return true;
+      if (!media) hiddenAds.push(post);
+      return !media;
     });
-    hasPosts ||= edges.some((edge) => !edge?.node?.end_of_feed_demarcator);
+    const added = edges.some(
+      (edge) =>
+        edge?.node && !edge.node.end_of_feed_demarcator && !hiddenAds.includes(adPostOf(edge)!),
+    );
+    hasPosts ||= added;
+    blockedPages = added ? 0 : blockedPages + 1;
     const codeOf = (edge: Edge) => (edge?.node?.media || edge?.node?.explore_story?.media)?.code;
     // A post that was hidden may be allowed by now, such as after following its account.
-    for (const edge of edges) {
-      if (keptPosts.delete(codeOf(edge)!)) applyCss(classify(location.pathname).page);
-    }
-    // Instagram also replaces the homepage if the filters leave nothing of its first posts. Keep one
-    // of them in the data and hide it on the page.
-    if (!edges.length && isFirstPage) {
+    for (const edge of edges) keptPosts.delete(codeOf(edge)!);
+    if (edges.length) lastPost = codeOf(edges[edges.length - 1]);
+    // Instagram also replaces the homepage if the filters leave nothing of its first posts. Until
+    // there is something to see, keep one blocked post in the data and hide it on the page. A hidden
+    // ad is already there, and will do if there is no such post.
+    if (!hasPosts && !hasKept) {
       const kept = feed.edges.find(codeOf);
-      if (kept) {
-        edges.push(kept);
-        keptPosts.add(codeOf(kept)!);
-        applyCss(classify(location.pathname).page);
-      }
+      if (kept) edges.push(kept);
+      const code = kept ? codeOf(kept) : hiddenAds.find((post) => post.code)?.code;
+      if (code) keptPosts.add(code);
+      hasKept = !!code;
     }
     feed.edges = edges;
-    isFirstPage = false;
     // The first page can be empty. After that, stop, or the page would keep asking for more.
     emptyPages = hasFollowed ? 0 : emptyPages + 1;
     if (settings.followingOnly && feed.page_info && emptyPages > 1) {
@@ -288,20 +378,41 @@ export function run(settings: FilterSettings) {
       // More suggestions arrived without a request that requestFollowingPosts recognised.
       if (!switched) report('request-shape');
     }
+    if (feed.page_info && blockedPages >= MOST_BLOCKED_PAGES) feed.page_info.has_next_page = false;
+    ended = blockedPages >= MOST_BLOCKED_PAGES || feed.page_info?.has_next_page === false;
+    // Ask for the Following posts by itself only once, in case that request is not recognised.
+    const isNeeded = !added || (settings.followingOnly && caughtUp && !switched && restarted);
+    waiting = ended ? 'no' : isNeeded ? 'yes' : 'if-short';
+    // Be quick the first time, also after a refresh. After that, leave time between requests.
+    const isFirst = nudges <= (restarted ? 1 : 0);
+    nextNudge = Date.now() + (isNeeded && isFirst ? 250 : 1900);
+    settlesAt = nextNudge;
+    nudges = 0;
+    restarted = false;
+    applyCss(classify(location.pathname).page);
+    startNudging();
   }
 
   // After its first few posts the homepage asks for suggestions. Instagram's Following page uses
   // the same request with a different label, so ask for that instead.
-  function requestFollowingPosts<Body>(body: Body): Body | string {
+  function requestFollowingPosts<Body>(request: XMLHttpRequest, body: Body): Body | string {
     if (typeof body !== 'string' || !body.includes('pagination_source')) return body;
     const params = new URLSearchParams(body);
     const variables = JSON.parse(params.get('variables') || 'null');
     if (!variables || variables.variant !== 'home' || !variables.data) return body;
     if (!variables.after) {
-      resetFeed();
-      return body;
+      // Forget the ones that failed.
+      topRequests = topRequests.filter((old) => isLoading(old) || hasText(old, FEED_KEY));
+      topRequests.push(request);
+      // Instagram may also start again by itself, right after a reply or because of a nudge. Keep
+      // counting then, or that could go on forever.
+      if (!nudges && Date.now() > settlesAt) blockedPages = shortNudges = 0;
     }
-    if (!settings.followingOnly) return body;
+    // Leave time for the reply. If there is none, the next nudge makes Instagram ask again. Count
+    // the request as well, so that at most half as many of them go unanswered.
+    nudges++;
+    nextNudge = Date.now() + 10_000;
+    if (!settings.followingOnly || !variables.after) return body;
     // The homepage's position means nothing in the Following posts, also when a failed request is
     // sent again. Later positions come from the Following posts.
     if (!switched) homePosition = variables.after;
@@ -330,25 +441,70 @@ export function run(settings: FilterSettings) {
       if (
         heading &&
         heading.textContent.length < 60 &&
-        !heading.querySelector('article,img,a')
+        !heading.matches('[role="progressbar"]') &&
+        !heading.querySelector('article,img,a,[role="progressbar"]')
       ) {
         heading.style.display = 'none';
       }
     }
   }
 
-  // Instagram only loads more after the first scroll, so a homepage with no new posts, or only
-  // blocked ones, would show a spinner until touched. Nudge it by a pixel until it asks for more.
+  // Instagram only loads more after the first scroll, and maybe only when the end of the list comes
+  // into view, so a homepage with no new posts, or only blocked ones, would show a spinner until
+  // touched. For a moment, move the end of the list away and scroll by a pixel.
+  function nudge() {
+    if (waiting === 'no' || isOver() || location.pathname !== '/') {
+      stopNudging();
+      return;
+    }
+    // Give loading from the top more time, but not forever.
+    const extra = topRequests.some(isLoading) ? 20_000 : 0;
+    // Not while the user is scrolling either.
+    if (Date.now() < Math.max(nextNudge + extra, lastMoved + 900)) return;
+    // With posts to see, the user can scroll, unless they all fit on the screen.
+    if (waiting === 'if-short') {
+      const canScroll = document.documentElement.scrollHeight > window.innerHeight;
+      if (canScroll || shortNudges >= MOST_BLOCKED_PAGES) {
+        stopNudging();
+        return;
+      }
+      shortNudges++;
+    }
+    nudges++;
+    untouchedNudges++;
+    nextNudge = Date.now() + 1000;
+    nudging = true;
+    applyCss('feed');
+    window.scrollBy(0, 1);
+    setTimeout(() => {
+      nudging = false;
+      applyCss(classify(location.pathname).page);
+      window.scrollBy(0, -1);
+    }, 100);
+  }
+  const isOver = () => nudges >= MOST_NUDGES || untouchedNudges >= MOST_NUDGES_UNTOUCHED;
+  // The timer stops by itself, so call this when there may be something to wait for again.
+  function startNudging() {
+    if (waiting !== 'no' && !nudgeTimer) nudgeTimer = window.setInterval(nudge, 250);
+  }
+  function stopNudging() {
+    clearInterval(nudgeTimer);
+    nudgeTimer = 0;
+  }
   if (anyFilter) {
-    window.addEventListener('load', () => {
-      let tries = 0;
-      const nudge = setInterval(() => {
-        const waiting =
-          (settings.followingOnly && caughtUp && !switched) || (keptPosts.size && !hasPosts);
-        if (!waiting || location.pathname !== '/' || ++tries > 10) clearInterval(nudge);
-        else window.scrollBy(0, 1);
-      }, 1000);
-    });
+    const moved = (event: Event) => {
+      lastMoved = Date.now();
+      // The page can scroll by itself, also because of a nudge.
+      if (!event.isTrusted || event.type === 'scroll') return;
+      const wasOver = isOver();
+      untouchedNudges = 0;
+      if (!wasOver) return;
+      nudges = 0;
+      startNudging();
+    };
+    for (const name of ['touchstart', 'touchmove', 'touchend', 'wheel', 'keydown', 'scroll']) {
+      window.addEventListener(name, moved, { capture: true, passive: true });
+    }
   }
 
   if (settings.followingOnly) {
@@ -369,7 +525,7 @@ export function run(settings: FilterSettings) {
     const send = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function (body) {
       try {
-        body = requestFollowingPosts(body);
+        body = requestFollowingPosts(this, body);
       } catch {
         if (settings.followingOnly) report('request-error');
       }
@@ -378,15 +534,15 @@ export function run(settings: FilterSettings) {
   }
 
   let feedSeen = false;
-  function findFeeds(value: unknown) {
+  function findFeeds(value: unknown, text: string) {
     if (!value || typeof value !== 'object') return;
     for (const [key, child] of Object.entries(value)) {
       if (key !== FEED_KEY || !child) {
-        findFeeds(child);
+        findFeeds(child, text);
         continue;
       }
       feedSeen = true;
-      if (Array.isArray(child.edges)) filterFeed(child);
+      if (Array.isArray(child.edges)) filterFeed(child, text);
       else report('feed-shape');
     }
   }
@@ -405,7 +561,7 @@ export function run(settings: FilterSettings) {
       const result = parse.apply(this as JSON, args);
       if (typeof args[0] === 'string' && args[0].includes(FEED_KEY)) {
         try {
-          findFeeds(result);
+          findFeeds(result, args[0]);
         } catch {
           report('feed-error');
         }
@@ -815,6 +971,9 @@ export function run(settings: FilterSettings) {
     }
     leaving = false;
     applyCss(target.page);
+    // Give Instagram time to draw the homepage again, or it can look too short.
+    if (justMoved) nextNudge = Math.max(nextNudge, Date.now() + 1000);
+    startNudging();
     allowZoom();
     if (settings.blockReels) checkViewer(justMoved);
   }

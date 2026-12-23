@@ -17,7 +17,7 @@ import { WebView } from 'react-native-webview';
 
 import { useFilterSettings } from '@/filters/settings';
 import { buildFilterScript } from '@/instagram/filter-script';
-import { LOGIN_ENDED, LOGIN_STARTED, PROBLEM_PREFIX } from '@/instagram/messages';
+import { LOGIN_ENDED, LOGIN_STARTED, PAGE_READY, PROBLEM_PREFIX } from '@/instagram/messages';
 import { INSTAGRAM_URL, whereToOpen } from '@/instagram/urls';
 import { TextButton } from '@/text-button';
 import { BRAND_GREEN } from '@/theme';
@@ -36,10 +36,18 @@ export function InstagramView() {
   const canGoBack = useRef(false);
   // Changing this replaces the web view with a new one.
   const [webViewKey, setWebViewKey] = useState(0);
+  // The web view shows its spinner until every picture has loaded, so hide it once the page is ready.
+  const [ready, setReady] = useState(false);
   const headerHeight = useHeaderHeight();
   const { colors } = useTheme();
   // Once dismissed, the notice stays away until the filters change or the app restarts.
   const [notice, setNotice] = useState<'none' | 'shown' | 'dismissed'>('none');
+
+  // The web view shows its spinner again only after this, and not when the page itself moves on.
+  const reload = useCallback(() => {
+    setReady(false);
+    webView.current?.reload();
+  }, []);
 
   // The page keeps running while the filters are open on top of it. Changed filters only take
   // effect on a page load, so reload once when the user comes back, and only if they changed.
@@ -48,8 +56,8 @@ export function InstagramView() {
       if (loadedScript.current === script) return;
       loadedScript.current = script;
       setNotice('none');
-      webView.current?.reload();
-    }, [script]),
+      reload();
+    }, [script, reload]),
   );
 
   // Android's back button goes back in the page first, and only then leaves the app.
@@ -107,6 +115,7 @@ export function InstagramView() {
             if (data === LOGIN_STARTED || data === LOGIN_ENDED) {
               loggingIn.current = data === LOGIN_STARTED;
             }
+            if (data === PAGE_READY) setReady(true);
             if (!data.startsWith(PROBLEM_PREFIX)) return;
             console.warn('Filters may not be working', data);
             setNotice((current) => (current === 'none' ? 'shown' : current));
@@ -114,21 +123,26 @@ export function InstagramView() {
           onNavigationStateChange={(state) => {
             canGoBack.current = state.canGoBack;
           }}
-          onContentProcessDidTerminate={() => webView.current?.reload()}
+          onContentProcessDidTerminate={reload}
           // Android cannot use a web view again after its page process has stopped.
           onRenderProcessGone={() => {
             canGoBack.current = false;
+            setReady(false);
             setWebViewKey((current) => current + 1);
           }}
           allowsBackForwardNavigationGestures
           allowsInlineMediaPlayback
           pullToRefreshEnabled
           startInLoadingState
-          renderLoading={() => (
-            <View style={styles.loading}>
-              <ActivityIndicator />
-            </View>
-          )}
+          renderLoading={() =>
+            ready ? (
+              <></>
+            ) : (
+              <View style={styles.loading}>
+                <ActivityIndicator />
+              </View>
+            )
+          }
           renderError={() => (
             <View style={[styles.error, { backgroundColor: colors.background }]}>
               <Text style={[styles.errorTitle, { color: colors.text }]}>Instagram did not load</Text>
@@ -137,7 +151,7 @@ export function InstagramView() {
               </Text>
               <Pressable
                 accessibilityRole="button"
-                onPress={() => webView.current?.reload()}
+                onPress={reload}
                 style={styles.button}>
                 <Text style={styles.buttonText}>Try again</Text>
               </Pressable>

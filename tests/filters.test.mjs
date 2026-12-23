@@ -457,8 +457,80 @@ test('refreshing the homepage keeps a post again, without changing requests', ()
 test('later pages with only blocked posts are removed completely', () => {
   const b = browser(VERIFIED);
   b.load('/');
-  assert.deepEqual(receive(b, [CAUGHT_UP]), { ids: 'end', more: true });
+  assert.deepEqual(receive(b, [by('friend', false), CAUGHT_UP]), { ids: 'friend end', more: true });
   assert.deepEqual(receive(b, [by('a', true)]), { ids: '', more: true });
+});
+
+test('only blocked posts after the caught up message keeps one of them', () => {
+  const b = browser(VERIFIED);
+  b.load('/');
+  assert.deepEqual(receive(b, [CAUGHT_UP]), { ids: 'end', more: true });
+  assert.deepEqual(receive(b, [by('a', true), by('b', true)]), { ids: 'a', more: true });
+  assert.match(b.css(), /article:has\(a\[href\*="\/code-a\/"\]\)/);
+  assert.deepEqual(receive(b, [by('c', true)]), { ids: '', more: true });
+});
+
+test('the feed ends after ten pages in a row with only blocked posts', () => {
+  for (const seen of [true, false]) {
+    const b = browser(VERIFIED);
+    b.load('/');
+    const blocked = () => receive(b, [by('a', true)]).more;
+    if (seen) {
+      for (let page = 1; page <= 9; page++) assert.equal(blocked(), true);
+      // Something to see starts the count again.
+      assert.deepEqual(receive(b, [by('friend', false)]), { ids: 'friend', more: true });
+    }
+    for (let page = 1; page <= 9; page++) assert.equal(blocked(), true, `page ${page}`);
+    assert.doesNotMatch(b.css(), /No posts to show/);
+    assert.equal(blocked(), false);
+    assert.equal(b.css().includes('No posts to show'), !seen);
+  }
+});
+
+test('ads that are Reels stay in the data, but are not something to see', () => {
+  const reel = { code: 'code-ad', product_type: 'clips' };
+  const photo = { code: 'code-photo', product_type: 'feed' };
+  const layouts = { items: (post) => ({ items: [post] }), media: (post) => ({ media: post }) };
+  for (const [name, layout] of Object.entries(layouts)) {
+    const start = () => {
+      const b = browser(ALL_ON);
+      b.load('/');
+      return b;
+    };
+    const hidden = [adWith('reel-ad', layout(reel))];
+    const nine = (b) => {
+      for (let page = 1; page <= 9; page++) {
+        assert.deepEqual(receive(b, hidden), { ids: 'reel-ad', more: true }, `${name}, page ${page}`);
+      }
+    };
+
+    const b = start();
+    nine(b);
+    assert.doesNotMatch(b.css(), /No posts to show/);
+    assert.deepEqual(receive(b, hidden), { ids: 'reel-ad', more: false }, name);
+    assert.match(b.css(), /code-ad.*No posts to show/);
+    assert.deepEqual(b.messages(), []);
+
+    // An ad to see starts the count again, and so does one that the filters cannot read.
+    for (const ad of [adWith('photo-ad', layout(photo)), AD]) {
+      const other = start();
+      nine(other);
+      assert.deepEqual(receive(other, [...hidden, ad]), { ids: `reel-ad ${ad.node.ad.id}`, more: true });
+      nine(other);
+      assert.equal(receive(other, hidden).more, false);
+      assert.doesNotMatch(other.css(), /No posts to show/);
+      assert.deepEqual(other.messages(), []);
+    }
+  }
+});
+
+test('a post that the followed posts repeat is not hidden on the homepage', () => {
+  const b = browser({ ...ALL_ON, followingOnly: true });
+  b.load('/');
+  assert.equal(receive(b, [by('a', false, { product_type: 'feed' }), CAUGHT_UP]).ids, 'a end');
+  b.request(homeRequest('home-position'));
+  assert.deepEqual(receive(b, [by('a', false, { product_type: 'feed' })]), { ids: '', more: true });
+  assert.doesNotMatch(b.css(), /code-a/);
 });
 
 test('reports feed data without the verified mark', () => {
