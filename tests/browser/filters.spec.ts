@@ -1149,8 +1149,10 @@ test.describe('a homepage whose posts are blocked', () => {
     // The last one loads ahead.
     expect(site.dataRequests).toHaveLength(4);
 
+    const old = await friend(page).allTextContents();
     await page.evaluate('loading = false; load(null)');
-    await expect(friend(page)).toHaveCount(0);
+    // The new one may already be there.
+    for (const text of old) await expect(page.getByText(text, { exact: true })).toHaveCount(0);
     await nudge(page, 3);
     await expect(friend(page)).toBeVisible();
     expect(site.dataRequests).toHaveLength(8);
