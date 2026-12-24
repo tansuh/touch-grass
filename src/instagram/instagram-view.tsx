@@ -12,15 +12,40 @@ import {
   Text,
   View,
 } from 'react-native';
+import Animated, { FadeOut } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 
 import { useFilterSettings } from '@/filters/settings';
 import { buildFilterScript } from '@/instagram/filter-script';
-import { LOGIN_ENDED, LOGIN_STARTED, PAGE_READY, PROBLEM_PREFIX } from '@/instagram/messages';
+import {
+  COLORED_PAGE,
+  LOGIN_ENDED,
+  LOGIN_STARTED,
+  PAGE_READY,
+  PLAIN_PAGE,
+  PROBLEM_PREFIX,
+} from '@/instagram/messages';
 import { INSTAGRAM_URL, whereToOpen } from '@/instagram/urls';
 import { TextButton } from '@/text-button';
-import { BRAND_GREEN } from '@/theme';
+import { BRAND_GREEN, pageBackground } from '@/theme';
+
+/** How long to wait after the last switch before the filters are applied behind the Filters screen. */
+const APPLY_DELAY = 1000;
+// Without motion if the phone's settings ask for that.
+const FADE_OUT = FadeOut.duration(200);
+
+/** Hides what is on the page that is open, but not its background, or shows it again. */
+const showPage = (isShown: boolean) =>
+  `document.body?.style.setProperty('opacity', '${isShown ? '' : '0'}', 'important'); true;`;
+
+/** Makes any page, also Facebook's, say whether it has a background of its own. */
+const CHECK_BACKGROUND = `(() => {
+  const isClear = (element) =>
+    !element || /^(transparent|rgba\\(.*, 0\\))$/.test(getComputedStyle(element).backgroundColor);
+  const isPlain = isClear(document.documentElement) && isClear(document.body);
+  window.ReactNativeWebView.postMessage(isPlain ? '${PLAIN_PAGE}' : '${COLORED_PAGE}');
+})(); true;`;
 
 function openInBrowser(url: string) {
   Linking.openURL(url).catch((error) => console.warn('Could not open link', error));
@@ -36,21 +61,34 @@ export function InstagramView() {
   const canGoBack = useRef(false);
   // Changing this replaces the web view with a new one.
   const [webViewKey, setWebViewKey] = useState(0);
-  // The web view shows its spinner until every picture has loaded, so hide it once the page is ready.
+  // The web view is still loading until it has every picture, so go by when the page is ready.
   const [ready, setReady] = useState(false);
+  const [isPlain, setIsPlain] = useState(false);
+  // The page that last started to load. Empty from a reload until its page starts.
+  const startedUrl = useRef('');
   const headerHeight = useHeaderHeight();
-  const { colors } = useTheme();
+  const { colors, dark } = useTheme();
+  const background = { backgroundColor: pageBackground(dark) };
   // Once dismissed, the notice stays away until the filters change or the app restarts.
   const [notice, setNotice] = useState<'none' | 'shown' | 'dismissed'>('none');
 
-  // The web view shows its spinner again only after this, and not when the page itself moves on.
+  // The page is covered again only after this, and not when it moves on by itself.
   const reload = useCallback(() => {
     setReady(false);
+    setIsPlain(false);
+    startedUrl.current = '';
     webView.current?.reload();
   }, []);
 
+  const finish = () => {
+    setReady(true);
+    webView.current?.injectJavaScript(CHECK_BACKGROUND);
+  };
+
   const startAgain = useCallback(() => {
     setReady(false);
+    setIsPlain(false);
+    startedUrl.current = '';
     setWebViewKey((current) => current + 1);
   }, []);
 
@@ -60,15 +98,22 @@ export function InstagramView() {
   }, [webViewKey]);
 
   // The page keeps running while the filters are open on top of it. Changed filters only take
-  // effect on a page load, so reload once when the user comes back, and only if they changed.
-  useFocusEffect(
-    useCallback(() => {
-      if (loadedScript.current === script) return;
-      loadedScript.current = script;
-      setNotice('none');
-      reload();
-    }, [script, reload]),
-  );
+  // effect on a page load, so reload once, and only if they changed.
+  const applyFilters = useCallback(() => {
+    if (loadedScript.current === script) return;
+    loadedScript.current = script;
+    setNotice('none');
+    // iPhone keeps showing the old page until the new one is drawn.
+    webView.current?.injectJavaScript(showPage(false));
+    reload();
+  }, [script, reload]);
+
+  // Reload behind the filters once the user stops switching, or at once when they come back sooner.
+  useFocusEffect(applyFilters);
+  useEffect(() => {
+    const timer = setTimeout(applyFilters, APPLY_DELAY);
+    return () => clearTimeout(timer);
+  }, [applyFilters]);
 
   // Android's back button goes back in the page first, and only then leaves the app.
   useFocusEffect(
@@ -98,78 +143,99 @@ export function InstagramView() {
             <TextButton title="Dismiss" onPress={() => setNotice('dismissed')} />
           </View>
         )}
-        <WebView<object>
-          key={webViewKey}
-          ref={webView}
-          source={{ uri: INSTAGRAM_URL }}
-          injectedJavaScriptBeforeContentLoaded={script}
-          // Every URL goes through onShouldStartLoadWithRequest, which makes the decision.
-          originWhitelist={['*']}
-          onShouldStartLoadWithRequest={({ url, isTopFrame }) => {
-            // Android does not send isTopFrame, and only asks about top-level web pages.
-            if (isTopFrame === false) return true;
-            const destination = whereToOpen(url, loggingIn.current);
-            if (destination === 'browser') openInBrowser(url);
-            return destination === 'in-app';
-          }}
-          onOpenWindow={({ nativeEvent: { targetUrl } }) => {
-            const destination = whereToOpen(targetUrl, loggingIn.current);
-            if (destination === 'browser') openInBrowser(targetUrl);
-            if (destination === 'in-app') {
-              webView.current?.injectJavaScript(
-                `location.assign(${JSON.stringify(targetUrl)}); true;`,
-              );
-            }
-          }}
-          onMessage={({ nativeEvent: { data } }) => {
-            if (data === LOGIN_STARTED || data === LOGIN_ENDED) {
-              loggingIn.current = data === LOGIN_STARTED;
-            }
-            if (data === PAGE_READY) setReady(true);
-            if (!data.startsWith(PROBLEM_PREFIX)) return;
-            console.warn('Filters may not be working', data);
-            setNotice((current) => (current === 'none' ? 'shown' : current));
-          }}
-          // Android does not ask about forms that a page sends, so another website can still open.
-          // Only a page that is really opening gets here. A refused link can reach
-          // onNavigationStateChange on Android. The login state may be out of date, so assume a login.
-          onLoadStart={({ nativeEvent: { url } }) => {
-            if (whereToOpen(url, true) === 'browser') startAgain();
-          }}
-          onNavigationStateChange={(state) => {
-            canGoBack.current = state.canGoBack;
-          }}
-          onContentProcessDidTerminate={reload}
-          // Android cannot use a web view again after its page process has stopped.
-          onRenderProcessGone={startAgain}
-          allowsBackForwardNavigationGestures
-          allowsInlineMediaPlayback
-          pullToRefreshEnabled
-          startInLoadingState
-          renderLoading={() =>
-            ready ? (
-              <></>
-            ) : (
-              <View style={styles.loading}>
-                <ActivityIndicator />
+        <View style={[styles.fill, background]}>
+          <WebView<object>
+            key={webViewKey}
+            ref={webView}
+            source={{ uri: INSTAGRAM_URL }}
+            // Otherwise it is white until the page is drawn, which can be after it has loaded. Not for a
+            // page without its own background, as that can have black text.
+            style={!isPlain && background}
+            injectedJavaScriptBeforeContentLoaded={script}
+            // Every URL goes through onShouldStartLoadWithRequest, which makes the decision.
+            originWhitelist={['*']}
+            onShouldStartLoadWithRequest={({ url, isTopFrame }) => {
+              // Android does not send isTopFrame, and only asks about top-level web pages.
+              if (isTopFrame === false) return true;
+              const destination = whereToOpen(url, loggingIn.current);
+              if (destination === 'browser') openInBrowser(url);
+              return destination === 'in-app';
+            }}
+            onOpenWindow={({ nativeEvent: { targetUrl } }) => {
+              const destination = whereToOpen(targetUrl, loggingIn.current);
+              if (destination === 'browser') openInBrowser(targetUrl);
+              if (destination === 'in-app') {
+                webView.current?.injectJavaScript(
+                  `location.assign(${JSON.stringify(targetUrl)}); true;`,
+                );
+              }
+            }}
+            onMessage={({ nativeEvent: { data } }) => {
+              if (data === LOGIN_STARTED || data === LOGIN_ENDED) {
+                loggingIn.current = data === LOGIN_STARTED;
+              }
+              if (data === PAGE_READY) setReady(true);
+              if (data === PLAIN_PAGE || data === COLORED_PAGE) setIsPlain(data === PLAIN_PAGE);
+              if (!data.startsWith(PROBLEM_PREFIX)) return;
+              console.warn('Filters may not be working', data);
+              setNotice((current) => (current === 'none' ? 'shown' : current));
+            }}
+            // Android does not ask about forms that a page sends, so another website can still open.
+            // Only a page that is really opening gets here. A refused link can reach
+            // onNavigationStateChange on Android. The login state may be out of date, so assume a login.
+            onLoadStart={({ nativeEvent: { url } }) => {
+              startedUrl.current = url;
+              if (whereToOpen(url, true) === 'browser') startAgain();
+            }}
+            // Facebook's login pages do not say when they are ready. An error has a code, and its
+            // "Try again" must not be covered. Android also reports the end of pages that only sent
+            // the user on, and of a load that a reload cancelled.
+            onLoadEnd={({ nativeEvent }) => {
+              const { current } = startedUrl;
+              const isLast = current && (Platform.OS !== 'android' || nativeEvent.url === current);
+              if ('code' in nativeEvent) {
+                setReady(true);
+                // The old page can still be there.
+                webView.current?.injectJavaScript(showPage(true));
+              } else if (isLast) finish();
+            }}
+            // Android does not always report the end of the page that started.
+            onLoadProgress={({ nativeEvent: { progress } }) => {
+              if (Platform.OS === 'android' && progress === 1 && startedUrl.current) finish();
+            }}
+            onNavigationStateChange={(state) => {
+              canGoBack.current = state.canGoBack;
+            }}
+            onContentProcessDidTerminate={reload}
+            // Android cannot use a web view again after its page process has stopped.
+            onRenderProcessGone={startAgain}
+            allowsBackForwardNavigationGestures
+            allowsInlineMediaPlayback
+            pullToRefreshEnabled
+            startInLoadingState
+            // The view below covers the page instead. Without this, the web view shows its own spinner.
+            renderLoading={() => <></>}
+            renderError={() => (
+              <View style={[styles.error, { backgroundColor: colors.background }]}>
+                <Text style={[styles.errorTitle, { color: colors.text }]}>Instagram did not load</Text>
+                <Text style={[styles.errorText, { color: colors.text }]}>
+                  Check your internet connection and try again.
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={reload}
+                  style={styles.button}>
+                  <Text style={styles.buttonText}>Try again</Text>
+                </Pressable>
               </View>
-            )
-          }
-          renderError={() => (
-            <View style={[styles.error, { backgroundColor: colors.background }]}>
-              <Text style={[styles.errorTitle, { color: colors.text }]}>Instagram did not load</Text>
-              <Text style={[styles.errorText, { color: colors.text }]}>
-                Check your internet connection and try again.
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                onPress={reload}
-                style={styles.button}>
-                <Text style={styles.buttonText}>Try again</Text>
-              </Pressable>
-            </View>
+            )}
+          />
+          {!ready && (
+            <Animated.View exiting={FADE_OUT} style={[styles.loading, background]}>
+              <ActivityIndicator />
+            </Animated.View>
           )}
-        />
+        </View>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );

@@ -734,6 +734,7 @@ test("a friend's own full-screen video still opens in a chat", async ({ site, pa
 
 test('does nothing when it runs a second time, as it does on Android', async ({ site, page }) => {
   await site.open('/', BLOCK_REELS, 'Page');
+  await expect.poll(() => site.messages).toContain('page:ready');
   const messages = site.messages.length;
   const unchanged = await page.evaluate((script) => {
     const state = () => [
@@ -1199,7 +1200,7 @@ test.describe('a homepage whose posts are blocked', () => {
     expect(site.dataRequests).toHaveLength(11);
   });
 
-  test('never says so below posts to see, also after a refresh that fails', async ({ site, page }) => {
+  test('says something else below posts to see, also after a refresh that fails', async ({ site, page }) => {
     await page.clock.install();
     site.replies = ['fail', feed('v')];
     await site.open('/', BLOCK_VERIFIED, homepage('ff', { again: true }));
@@ -1211,6 +1212,8 @@ test.describe('a homepage whose posts are blocked', () => {
     expect(site.dataRequests).toHaveLength(11);
     await expect(friend(page)).toHaveCount(2);
     await expect(page.locator('article:visible')).toHaveCount(2);
+    const text = await friend(page).last().evaluate((post) => getComputedStyle(post, '::after').content);
+    expect(text).toContain('No more posts to show');
   });
 
   test('is nudged at most thirty times until it is touched', async ({ site, page }) => {
@@ -1258,10 +1261,16 @@ test.describe('a homepage whose posts are blocked', () => {
 
     await site.open('/', BLOCK_VERIFIED, homepage('vv', { delay: 100 }));
     for (let time = 0; time < 6; time++) {
-      await page.evaluate(() => document.body.dispatchEvent(new Event('touchmove', { bubbles: true })));
+      await page.evaluate(() => {
+        const touches = [{ clientX: 9, clientY: 9 }];
+        document.body.dispatchEvent(Object.assign(new Event('touchmove', { bubbles: true }), { touches }));
+      });
       await page.clock.fastForward(600);
     }
     expect(await page.evaluate('scrolls')).toBe(0);
+    await page.evaluate(() => {
+      document.body.dispatchEvent(Object.assign(new Event('touchend', { bubbles: true }), { touches: [] }));
+    });
     await page.clock.fastForward(1000);
     await expect(friend(page)).toBeVisible();
   });
@@ -1360,10 +1369,450 @@ test.describe('a homepage whose posts are blocked', () => {
     expect(text).toContain('No posts to show');
   });
 
+  test.describe('below a post to see', () => {
+    const SEARCHING = 'Looking for posts';
+    const STOPPED = 'No more posts to show';
+    const pages = (count: number, posts: string) => Array.from({ length: count }, () => feed(posts));
+    const toEnd = async (page: Page) => {
+      await expect(friend(page)).not.toHaveCount(0);
+      await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+    };
+    /** What the script says below the posts, wherever that is. */
+    const below = (page: Page) =>
+      page.evaluate(() =>
+        [...document.querySelectorAll('article,main')]
+          .filter((element) => element.getClientRects().length)
+          .map((element) => getComputedStyle(element, '::after').content)
+          .filter((content) => content !== 'none')
+          .join(),
+      );
+    /** Sends a touch event with this many fingers on the page. */
+    const touch = (page: Page, type: string, fingers: number) =>
+      page.evaluate(
+        ([name, count]) => {
+          const event = new Event(name as string, { bubbles: true });
+          document.body.dispatchEvent(Object.assign(event, { touches: Array(Number(count)).fill({ clientX: 9, clientY: 9 }) }));
+        },
+        [type, fingers],
+      );
+
+    test('finds the next one after five blocked pages in a few seconds', async ({ site, page }) => {
+      site.replies = [...pages(5, 'vvvv'), feed('f')];
+      await site.open('/', BLOCK_VERIFIED, homepage('fv'));
+      await toEnd(page);
+      await expect(friend(page)).toHaveCount(2, { timeout: 9000 });
+      expect(site.dataRequests).toHaveLength(6);
+    });
+
+    test('finds the next one when the text pushes the spinner off the screen', async ({ site, page }) => {
+      // Posts that grow with the text in them.
+      const extra = '<style>article { height: auto !important; padding-top: 900px }</style>';
+      site.replies = [feed('vvvv'), feed('f')];
+      await site.open('/', BLOCK_VERIFIED, homepage('fv', { extra, height: '0' }));
+      await toEnd(page);
+      await expect(friend(page)).toHaveCount(2, { timeout: 9000 });
+    });
+
+    test('finds the next one when the user stops just before the end, but not far from it', async ({ site, page }) => {
+      await page.clock.install();
+      const extra = '<style>article { height: auto !important; padding-top: 900px } main { padding-bottom: 48px }</style>';
+      for (const [distance, posts, requests] of [[60, 2, 3], [1500, 3, 1]]) {
+        const first = slowReply();
+        site.replies = [first.reply, feed('vvvv'), feed('f')];
+        site.dataRequests = [];
+        await site.open('/', BLOCK_VERIFIED, homepage(posts === 2 ? 'fvvv' : 'fff', { extra, height: '0' }));
+        await toEnd(page);
+        await expect.poll(() => site.dataRequests.length).toBe(1);
+        await page.evaluate((up) => scrollTo(0, document.documentElement.scrollHeight - innerHeight - up), distance);
+        first.answer(feed('vvvv'));
+        await expect.poll(() => below(page)).toContain(SEARCHING);
+        await nudge(page, 5);
+        await expect(friend(page)).toHaveCount(posts);
+        expect(site.dataRequests).toHaveLength(requests);
+      }
+    });
+
+    test('says that it is looking where the spinner is, without moving that', async ({ site, page }) => {
+      await page.clock.install();
+      const extra = '<style>article { height: auto !important; padding-top: 900px; overflow: hidden }</style>';
+      site.replies = [feed('v'), slowReply().reply];
+      await site.open('/', BLOCK_VERIFIED, homepage('ff', { extra, height: '0' }));
+      await toEnd(page);
+      const place = () =>
+        page.evaluate(() => {
+          const spinner = document.querySelector('#spinner')!.getBoundingClientRect();
+          return [spinner.top + scrollY, document.documentElement.scrollHeight];
+        });
+      const before = await place();
+      await expect.poll(() => below(page)).toContain(SEARCHING);
+      expect(await place()).toEqual(before);
+    });
+
+    test('says that it is looking on the spinner, also when something else is above that', async ({ site, page }) => {
+      await page.clock.install();
+      site.replies = [feed('v'), slowReply().reply];
+      await site.open('/', BLOCK_VERIFIED, homepage('ff', { height: '0' }));
+      await page.evaluate(() => {
+        document.querySelector('#spinner')!.insertAdjacentHTML('beforebegin', '<h2>Suggested for you</h2>');
+      });
+      await toEnd(page);
+      await expect.poll(() => below(page)).toContain(SEARCHING);
+      const [middle, top, bottom, inPosts] = await page.evaluate(() => {
+        const main = document.querySelector('main')!;
+        const text = getComputedStyle(main, '::after');
+        const spinner = document.querySelector('#spinner')!.getBoundingClientRect();
+        const posts = [...document.querySelectorAll('article')].map((post) => getComputedStyle(post, '::after').content);
+        const middle = main.getBoundingClientRect().bottom + parseFloat(text.top) + parseFloat(text.lineHeight) / 2;
+        return [middle, spinner.top, spinner.bottom, posts.join()] as const;
+      });
+      expect(middle).toBeGreaterThan(top + 10);
+      expect(middle).toBeLessThan(bottom - 10);
+      expect(inPosts).toBe('none,none');
+    });
+
+    test('keeps the text that it is looking in place during a nudge', async ({ site, page }) => {
+      await page.clock.install();
+      site.replies = [feed('v'), slowReply().reply];
+      await site.open('/', BLOCK_VERIFIED, homepage('ff', { height: '0' }));
+      await toEnd(page);
+      await expect.poll(() => below(page)).toContain(SEARCHING);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1));
+      const top = () => page.evaluate(() => document.querySelector('#spinner')!.getBoundingClientRect().top + scrollY);
+      const place = await top();
+      /** The top and bottom of the text in a picture of the spinner's place, as CSS cannot tell. */
+      const textPlace = async () => {
+        // A nudge scrolls by a pixel.
+        const y = place - (await page.evaluate(() => scrollY));
+        const picture = await page.screenshot({ clip: { x: 0, y, width: page.viewportSize()!.width, height: 50 } });
+        return page.evaluate(async (data) => {
+          const image = new Image();
+          image.src = `data:image/png;base64,${data}`;
+          await image.decode();
+          const { width, height } = image;
+          const context = Object.assign(document.createElement('canvas'), { width, height }).getContext('2d')!;
+          context.drawImage(image, 0, 0);
+          const pixels = context.getImageData(0, 0, width, height).data;
+          const rows = [...Array(height).keys()].filter((row) =>
+            pixels.subarray(row * width * 4, (row + 1) * width * 4).some((value) => value < 180),
+          );
+          return rows.length ? [rows[0] / devicePixelRatio, rows[rows.length - 1] / devicePixelRatio] : null;
+        }, picture.toString('base64'));
+      };
+      /** Lets the time go on in small steps until the spinner is there, or away. */
+      const wait = async (isAway: boolean) => {
+        for (let step = 0; step < 200 && (await top()) > place + 1000 !== isAway; step++) await page.clock.runFor(20);
+        expect((await top()) > place + 1000).toBe(isAway);
+      };
+
+      await wait(false);
+      const before = (await textPlace())!;
+      expect(before[1] - before[0]).toBeGreaterThan(8);
+      expect(site.dataRequests).toHaveLength(1);
+      // Not to the pixel, as the browser rounds.
+      const same = before.map((edge) => expect.closeTo(edge, 0));
+      await wait(true);
+      expect(await textPlace()).toEqual(same);
+      await wait(false);
+      expect(await textPlace()).toEqual(same);
+      expect(await top()).toBe(place);
+      await expect.poll(() => site.dataRequests.length).toBe(2);
+    });
+
+    test('stops saying that it is looking when it gives up, until it is touched', async ({ site, page }) => {
+      await page.clock.install();
+      site.replies = [feed('v'), 'fail'];
+      await site.open('/', BLOCK_VERIFIED, homepage('f'));
+      await toEnd(page);
+      await expect.poll(() => below(page)).toContain(SEARCHING);
+      await expect(page.locator('#spinner')).toHaveCSS('opacity', '0');
+      await nudge(page, 14);
+      expect(await below(page)).toBe('');
+      await expect(page.locator('#spinner')).toHaveCSS('opacity', '1');
+      await page.touchscreen.tap(100, 20);
+      expect(await below(page)).toContain(SEARCHING);
+    });
+
+    for (const [name, settings] of [
+      ['Block Reels', BLOCK_REELS],
+      ['Only people I follow', FOLLOWING_ONLY],
+      ['Block verified accounts', BLOCK_VERIFIED],
+    ] as const) {
+      for (const [kind, posts, more] of [
+        ['an empty last page', '', false],
+        ['a last page with only the caught up message', 'e', false],
+        ['only the caught up message and more to come', 'e', true],
+      ] as const) {
+        test(`does not blame ${name} for ${kind}`, async ({ site, page }) => {
+          await page.clock.install();
+          const reply = feed(posts);
+          reply.xdt_api__v1__feed__timeline__connection.page_info.has_next_page = more;
+          site.replies = [reply, slowReply().reply];
+          await site.open('/', settings, homepage('ff'));
+          await toEnd(page);
+          await expect.poll(() => page.evaluate('list.children.length + "," + loading')).toMatch(more ? /^[23],/ : /,false$/);
+          await expect.poll(() => site.dataRequests.length).toBeGreaterThan(0);
+          await page.waitForTimeout(200);
+          expect(await below(page)).toBe('');
+          await nudge(page, 1);
+          expect(await below(page)).toBe('');
+          await expect(page.locator('#spinner')).toHaveCSS('opacity', '1');
+        });
+      }
+    }
+
+    test('finds the next one while the user keeps swiping', async ({ site, page }) => {
+      site.replies = [feed('vvvv'), feed('f')];
+      await site.open('/', BLOCK_VERIFIED, homepage('fv'));
+      await toEnd(page);
+      for (let time = 0; time < 10; time++) {
+        await touch(page, 'touchstart', 1);
+        await touch(page, 'touchmove', 1);
+        await touch(page, 'touchend', 0);
+        await page.waitForTimeout(600);
+      }
+      await expect(friend(page)).toHaveCount(2, { timeout: 100 });
+    });
+
+    for (const [name, settings] of [
+      ['Block verified accounts', BLOCK_VERIFIED],
+      ['Only people I follow', FOLLOWING_ONLY],
+      ['all filters', { ...NO_REELS_AT_ALL, followingOnly: true, blockVerified: true }],
+    ] as const) {
+      test(`says so when there are no more with ${name}`, async ({ site, page }) => {
+        const strangers = feed('vrv');
+        for (const { node } of strangers.xdt_api__v1__feed__timeline__connection.edges) {
+          Object.assign(node.media!.user, { friendship_status: { following: false } });
+        }
+        await page.clock.install();
+        site.replies = [settings.followingOnly ? strangers : feed('v')];
+        await site.open('/', settings, homepage('f'));
+        await toEnd(page);
+        await nudge(page, 14);
+        expect(site.dataRequests).toHaveLength(settings.followingOnly ? 2 : 10);
+        expect(await page.evaluate('spinner.hidden')).toBe(true);
+        expect(await below(page)).toContain(STOPPED);
+        await expect(friend(page)).toHaveCount(1);
+        await nudge(page, 3);
+        expect(site.dataRequests).toHaveLength(settings.followingOnly ? 2 : 10);
+      });
+    }
+
+    test('says nothing when the feed itself ends', async ({ site, page }) => {
+      const last = feed('f');
+      last.xdt_api__v1__feed__timeline__connection.page_info.has_next_page = false;
+      site.replies = [last];
+      await site.open('/', BLOCK_VERIFIED, homepage('ff'));
+      await toEnd(page);
+      await expect(friend(page)).toHaveCount(3);
+      expect(await below(page)).toBe('');
+    });
+
+    test('does not ask for more while a finger is down', async ({ site, page }) => {
+      await page.clock.install();
+      site.replies = [feed('v'), feed('v'), feed('f')];
+      await site.open('/', BLOCK_VERIFIED, homepage('f'));
+      await toEnd(page);
+      await expect.poll(() => site.dataRequests.length).toBe(1);
+      await touch(page, 'touchstart', 1);
+      await touch(page, 'touchstart', 2);
+      await touch(page, 'touchend', 1);
+      await nudge(page, 3);
+      expect(site.dataRequests).toHaveLength(1);
+      await touch(page, 'touchcancel', 0);
+      await nudge(page, 3);
+      await expect(friend(page)).toHaveCount(2);
+
+      // A touch goes on where it started, also after the page removes that post.
+      site.replies = [feed('f')];
+      await site.open('/', BLOCK_VERIFIED, homepage('vv', { delay: 100 }));
+      const requests = site.dataRequests.length;
+      await page.evaluate(() => {
+        const post = document.body.appendChild(document.createElement('p'));
+        const send = (type: string, touches: object[]) =>
+          post.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { touches }));
+        send('touchstart', [{ clientX: 9, clientY: 9 }]);
+        post.remove();
+        send('touchend', []);
+      });
+      await nudge(page, 2);
+      expect(site.dataRequests.length).toBeGreaterThan(requests);
+    });
+
+    test('slows down after twenty blocked pages in a minute', async ({ site, page }) => {
+      await page.clock.install();
+      site.replies = [feed('v')];
+      await site.open('/', BLOCK_VERIFIED, homepage('f'));
+      const receive = () => page.evaluate((text) => void JSON.parse(text), JSON.stringify(feed('v')));
+      /** How long after a blocked page the next nudge comes. */
+      const wait = async () => {
+        // A post to see first, so that ten blocked pages in a row do not end the feed.
+        await page.evaluate((text) => void JSON.parse(text), JSON.stringify(feed('f')));
+        await receive();
+        const before = await page.evaluate<number>('nudges');
+        let waited = 0;
+        while ((await page.evaluate('nudges')) === before && waited < 5000) {
+          await page.clock.runFor(50);
+          waited += 50;
+        }
+        return waited;
+      };
+      await toEnd(page);
+      await expect.poll(() => site.dataRequests.length).toBe(1);
+      // The first one is quicker.
+      await wait();
+      await page.evaluate('loading = true');
+      expect(await wait()).toBeLessThan(1000);
+      for (let time = 0; time < 17; time++) {
+        await receive();
+        if (time % 5 === 0) await page.evaluate((text) => void JSON.parse(text), JSON.stringify(feed('f')));
+      }
+      expect(await wait()).toBeGreaterThanOrEqual(1900);
+      await page.clock.fastForward(61_000);
+      expect(await wait()).toBeLessThan(1000);
+    });
+
+    test('says that it is looking until the next one is there, without moving any post', async ({ site, page }) => {
+      await page.clock.install();
+      // Posts that grow with the text in them.
+      const extra = '<style>article { height: auto !important; padding-top: 900px }</style>';
+      const next = slowReply();
+      site.replies = [feed('v'), feed('v'), next.reply, slowReply().reply];
+      await site.open('/', BLOCK_VERIFIED, homepage('ff', { extra, height: '0' }));
+      // Like React, draw the posts some time after reading them.
+      await page.evaluate(() => {
+        const page = window as any;
+        const { show } = page;
+        page.show = (text: string) => {
+          const data = JSON.parse(text);
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            const { parse } = JSON;
+            JSON.parse = () => data;
+            show(text);
+            JSON.parse = parse;
+          }));
+        };
+      });
+      await toEnd(page);
+      await expect.poll(() => site.dataRequests.length).toBe(1);
+      await expect.poll(async () => {
+        await page.clock.runFor(100);
+        return below(page);
+      }).toContain(SEARCHING);
+      await toEnd(page);
+      await page.clock.runFor(300);
+      await page.evaluate(() => {
+        const page = window as any;
+        const post = document.querySelectorAll('article')[1];
+        const top = post.getBoundingClientRect().top;
+        page.moves = [];
+        page.texts = [];
+        page.opacities = [];
+        const check = () => {
+          page.opacities.push(getComputedStyle(page.spinner).opacity);
+          page.moves.push(Math.abs(post.getBoundingClientRect().top - top));
+          if (document.querySelectorAll('article').length < 3) {
+            page.texts.push(getComputedStyle(document.querySelector('main')!, '::after').content);
+          }
+        };
+        addEventListener('scroll', check);
+        new MutationObserver(check).observe(document.body, { childList: true, subtree: true });
+        page.check = check;
+      });
+      for (let time = 0; time < 40 && site.dataRequests.length < 3; time++) {
+        await page.clock.runFor(100);
+        await page.evaluate('check()');
+      }
+      next.answer(feed('f'));
+      for (let time = 0; time < 10; time++) {
+        await page.clock.runFor(16);
+        await page.evaluate('check()');
+        await page.waitForTimeout(30);
+      }
+      await expect(friend(page)).toHaveCount(3);
+      expect(await below(page)).toBe('');
+      expect(Math.max(...(await page.evaluate<number[]>('moves')))).toBeLessThanOrEqual(1);
+      expect((await page.evaluate<string[]>('texts')).every((text) => text.includes('Looking'))).toBe(true);
+      // The text replaces the spinner.
+      expect((await page.evaluate<string[]>('opacities'))[0]).toBe('0');
+    });
+
+    test('stops saying that it is looking if the page never draws the next one', async ({ site, page }) => {
+      await page.clock.install();
+      const next = slowReply();
+      site.replies = [feed('v'), next.reply];
+      await site.open('/', BLOCK_VERIFIED, homepage('f'));
+      await toEnd(page);
+      await nudge(page, 2);
+      expect(await below(page)).toContain(SEARCHING);
+      await page.evaluate('show = function (text) { JSON.parse(text); }');
+      next.answer(feed('f'));
+      await expect.poll(() => page.evaluate('loading')).toBe(false);
+      expect(await below(page)).toContain(SEARCHING);
+      await page.clock.fastForward(2100);
+      expect(await below(page)).toBe('');
+    });
+
+    for (const [name, settings, last] of [
+      ['an ad', BLOCK_VERIFIED, /^a/],
+      ['a post before a hidden ad', BLOCK_REELS, /^f/],
+    ] as const) {
+      test(`says so below ${name}`, async ({ site, page }) => {
+        await page.clock.install();
+        site.replies = [feed(settings.blockReels ? 'r' : 'v')];
+        await site.open('/', settings, homepage('fa'));
+        await toEnd(page);
+        await nudge(page, 14);
+        const texts = await page
+          .locator('article:visible')
+          .evaluateAll((posts) => posts.map((post) => [post.textContent, getComputedStyle(post, '::after').content]));
+        expect(texts.at(-1)![0]).toMatch(last);
+        expect(texts.at(-1)![1]).toContain(STOPPED);
+        expect(await below(page)).not.toContain(',');
+      });
+    }
+
+    test('finds the next one after the page removed the last one', async ({ site, page }) => {
+      await page.clock.install();
+      const next = slowReply();
+      site.replies = [next.reply, feed('v'), feed('f')];
+      await site.open('/', BLOCK_VERIFIED, homepage('ff'));
+      await toEnd(page);
+      await expect.poll(() => site.dataRequests.length).toBe(1);
+      await page.evaluate(() => document.querySelectorAll('article')[1].remove());
+      next.answer(feed('v'));
+      await nudge(page, 4);
+      await expect(friend(page)).toHaveCount(2);
+    });
+
+    test('does not let the code of a post change the styles of the page', async ({ site, page }) => {
+      await page.clock.install();
+      const odd = feed('ff');
+      odd.xdt_api__v1__feed__timeline__connection.edges[1].node.media!.code = 'x"]){}main{display:none}';
+      site.replies = [feed('v')];
+      await site.open('/', BLOCK_VERIFIED, homepage(odd));
+      await toEnd(page);
+      await nudge(page, 14);
+      await expect(page.locator('main')).toBeVisible();
+      expect(await below(page)).toContain(STOPPED);
+    });
+
+    test('says so where the last post was, if the page removed it', async ({ site, page }) => {
+      await page.clock.install();
+      site.replies = [feed('v')];
+      await site.open('/', BLOCK_VERIFIED, homepage('ff'));
+      await toEnd(page);
+      await nudge(page, 14);
+      expect(await below(page)).toContain(STOPPED);
+      await page.evaluate(() => document.querySelectorAll('article')[1].remove());
+      expect(await below(page)).toContain(STOPPED);
+    });
+  });
+
   test('is not nudged during a refresh, unless that takes too long', async ({ site, page }) => {
     await page.clock.install();
     site.replies = [slowReply().reply];
     await site.open('/', BLOCK_VERIFIED, homepage('vv'));
+    await expect(page.locator('article')).toHaveCount(1);
     await page.evaluate('loading = false; load(null)');
     const before = await page.evaluate<number>('nudges');
     await nudge(page, 2);
@@ -1377,6 +1826,7 @@ test.describe('a homepage whose posts are blocked', () => {
     const position = posts.xdt_api__v1__feed__timeline__connection.page_info.end_cursor;
     site.replies = [posts, 'fail', feed('f')];
     await site.open('/', FOLLOWING_ONLY, homepage('ff'));
+    await expect(friend(page)).toHaveCount(2);
     await load(site, 'position');
     await expect(friend(page)).toHaveCount(3);
     await load(site, 'null');
@@ -1407,6 +1857,7 @@ test.describe('a homepage whose posts are blocked', () => {
     const posts = feed('f');
     site.replies = [feed('f'), next.reply, refresh.reply, posts];
     await site.open('/', FOLLOWING_ONLY, homepage('ff'));
+    await expect(friend(page)).toHaveCount(2);
     await load(site, 'position');
     await expect(friend(page)).toHaveCount(3);
     await load(site, 'position');
@@ -1436,6 +1887,37 @@ test.describe('a homepage whose posts are blocked', () => {
     const moves = await page.evaluate<number[]>('moves');
     expect(moves.length).toBeGreaterThan(1);
     expect(Math.max(...moves)).toBeLessThanOrEqual(1);
+  });
+});
+
+test.describe('a page that is slow to draw', () => {
+  const ready = (site: Site) => site.messages.filter((message) => message === 'page:ready').length;
+  // Frames that come only when the test asks for them.
+  const body = `<p>Page</p><script>
+    var frames = [];
+    window.requestAnimationFrame = function (callback) { return frames.push(callback); };
+    function draw() { frames.splice(0).forEach(function (callback) { callback(0); }); }
+  </script>`;
+
+  test('is ready once it is drawn', async ({ site, page }) => {
+    await page.clock.install();
+    await site.open('/', OFF, body);
+    await page.evaluate('draw()');
+    await page.waitForTimeout(100);
+    expect(ready(site)).toBe(0);
+    await page.evaluate('draw()');
+    await expect.poll(() => ready(site)).toBe(1);
+    await page.clock.runFor(2000);
+    expect(ready(site)).toBe(1);
+  });
+
+  test('is ready after a second if it is hidden, and so never drawn', async ({ site, page }) => {
+    await page.clock.install();
+    await site.open('/', OFF, body);
+    await page.clock.runFor(500);
+    expect(ready(site)).toBe(0);
+    await page.clock.runFor(600);
+    await expect.poll(() => ready(site)).toBe(1);
   });
 });
 

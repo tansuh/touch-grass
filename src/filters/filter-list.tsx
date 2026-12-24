@@ -1,10 +1,15 @@
 import { useTheme } from 'expo-router';
 import type { ReactNode } from 'react';
 import { Platform, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import Animated, { LinearTransition } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { setFilter, useFilterSettings } from '@/filters/settings';
 import { BRAND_GREEN } from '@/theme';
+
+// Without motion if the phone's settings ask for that. Do not fade rows in or out as well: on Android
+// without animations, a row that is quickly switched off and on could then stay away.
+const SLIDE = LinearTransition.duration(200);
 
 /** The filter switches. `children` go below them. */
 export function FilterList({ children }: { children?: ReactNode }) {
@@ -47,7 +52,7 @@ export function FilterList({ children }: { children?: ReactNode }) {
         value={settings.blockVerified}
         onChange={(value) => setFilter('blockVerified', value)}
       />
-      {children}
+      {children && <Animated.View layout={SLIDE}>{children}</Animated.View>}
     </ScrollView>
   );
 }
@@ -62,7 +67,7 @@ type FilterRowProps = {
 function FilterRow({ title, description, value, onChange }: FilterRowProps) {
   const { colors } = useTheme();
   return (
-    <View style={[styles.row, { backgroundColor: colors.card }]}>
+    <Animated.View layout={SLIDE} style={[styles.row, { backgroundColor: colors.card }]}>
       <View style={styles.label}>
         <Text style={[styles.title, { color: colors.text }]}>{title}</Text>
         <Text style={[styles.description, { color: colors.text }]}>{description}</Text>
@@ -74,7 +79,7 @@ function FilterRow({ title, description, value, onChange }: FilterRowProps) {
         value={value}
         onValueChange={onChange}
       />
-    </View>
+    </Animated.View>
   );
 }
 

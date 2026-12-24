@@ -13,3 +13,6 @@ export const darkTheme = {
   ...DarkTheme,
   colors: { ...DarkTheme.colors, primary: '#6FD39B' },
 };
+
+/** What shows behind Instagram's page until it is drawn. The same as the page's own background. */
+export const pageBackground = (dark: boolean) => (dark ? '#000' : '#fff');

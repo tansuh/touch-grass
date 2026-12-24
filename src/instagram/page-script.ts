@@ -64,6 +64,8 @@ type Lock = {
 const COMMENTS_OR_LIKES = /\/(comments|liked_by)\/?$/;
 /** How many pages of only blocked posts in a row to load before the feed ends. */
 const MOST_BLOCKED_PAGES = 10;
+/** How many blocked pages in a minute to load quickly. After that, leave more time between them. */
+const MOST_QUICK_PAGES = 20;
 /** How often to try to make Instagram load more without getting anything. See `nudge`. */
 const MOST_NUDGES = 20;
 /** How often to do that in total until the user touches the page, whatever Instagram answers. */
@@ -181,21 +183,51 @@ export function run(settings: FilterSettings) {
             'display:block;padding:48px 24px;text-align:center;opacity:.6}';
         }
       }
+      message += belowLastPost();
       if (nudging) {
         // A page that fits on the screen cannot scroll.
         message += 'html{min-height:200vh !important}';
         // With posts to see, push the spinner away below the last one, so that no post moves.
         // Otherwise move the spinner itself, also with a kept post, as an ad's link may lack its code.
-        if (hasPosts && lastPost) {
-          message += `article:has(a[href*="/${lastPost}/"]){margin-bottom:500vh !important}`;
-        } else {
-          message += 'main [role="progressbar"]{position:relative !important;top:500vh !important}';
+        const post = hasPosts && lastPost && `a[href*="/${lastPost}/"]`;
+        if (post) {
+          message += `article:has(${post}){margin-bottom:500vh !important}`;
+          // The text of `belowLastPost` stays where it is, or it would blink.
+          message += `main:has(article ${post})::after{top:calc(-500vh - 54px) !important}`;
         }
+        const page = post ? `main:not(:has(article ${post}))` : 'main';
+        message += `${page} [role="progressbar"]{position:relative !important;top:500vh !important}`;
       }
     }
     // Safari zooms in on a text box with smaller text when it is tapped, now that zooming is allowed.
     const inputs = 'input,textarea,[contenteditable="true"]{font-size:16px !important}';
     return (hidden.length ? hidden.join(',') + '{display:none !important}' : '') + message + inputs;
+  }
+
+  // Says below the last post to see that the next ones are blocked, instead of nothing or a spinner.
+  function belowLastPost() {
+    const isStopped = !arriving && ended;
+    if (!hasPosts || !(arriving || (blockedPages > 0 && hidesNext)) || (!isStopped && isOver())) return '';
+    // This grey is readable on both white and black.
+    const style = 'display:block;text-align:center;font-size:14px;color:#767676';
+    if (isStopped) {
+      const post = lastPost && `article a[href*="/${lastPost}/"]`;
+      // The page can remove posts that are far away, and an ad's link may lack its code.
+      const places = post
+        ? `main article:has(a[href*="/${lastPost}/"])::after,main:not(:has(${post}))::after`
+        : 'main::after';
+      const text = 'No more posts to show. Your filters hide the next ones.';
+      return `${places}{content:"${text}";${style};padding:32px 24px}`;
+    }
+    // Keep the text until the new post is drawn, or the spinner would show for a moment.
+    const main = arriving ? `main:not(:has(${arriving}))` : 'main';
+    // This replaces the spinner, which would blink at each nudge. The spinner must stay where it is, as
+    // Instagram loads more when it comes into view, so the text takes no space and goes on top of it.
+    return (
+      `${main}::after{content:"Looking for posts your filters allow…";${style};height:0;` +
+      'line-height:48px;position:relative;top:-54px}' +
+      `${main} [role="progressbar"]{opacity:0 !important}`
+    );
   }
 
   // Instagram turns zooming off for the whole page.
@@ -207,8 +239,16 @@ export function run(settings: FilterSettings) {
     }
   }
   document.addEventListener('DOMContentLoaded', allowZoom);
+  // The app then uncovers the page, so wait until it is drawn, or the last page would still show. A
+  // hidden page is never drawn, so do not wait forever.
   document.addEventListener('DOMContentLoaded', () => {
-    window.ReactNativeWebView?.postMessage(PAGE_READY);
+    let isSent = false;
+    const send = () => {
+      if (!isSent) window.ReactNativeWebView?.postMessage(PAGE_READY);
+      isSent = true;
+    };
+    requestAnimationFrame(() => requestAnimationFrame(send));
+    setTimeout(send, 1000);
   });
 
   const sheet = new CSSStyleSheet();
@@ -231,12 +271,18 @@ export function run(settings: FilterSettings) {
   let emptyPages = 0;
   let switched = false;
   let hasPosts = false;
-  // The code of the post at the end of the list, if that is a post with a code.
+  // The code of the post or ad to see at the end of the list, if it has one.
   let lastPost: string | undefined;
+  // The links of the first posts to see after blocked ones, until the page has had time to draw them.
+  let arriving = '';
   // Whether a blocked post was kept because there was nothing else.
   let hasKept = false;
   // Pages in a row that added nothing to see.
   let blockedPages = 0;
+  // Whether the filters hid anything after the last post to see. A page can also just be empty.
+  let hidesNext = false;
+  // When the pages of the last minute came that added nothing.
+  let blockedTimes: number[] = [];
   let ended = false;
   // Whether to make Instagram load more without waiting for the user. See `nudge`.
   let waiting: 'no' | 'if-short' | 'yes' = 'no';
@@ -260,6 +306,7 @@ export function run(settings: FilterSettings) {
   let nudging = false;
   let nudgeTimer = 0;
   let lastMoved = 0;
+  let isTouched = false;
 
   function resetFeed() {
     homePosts = {};
@@ -267,6 +314,7 @@ export function run(settings: FilterSettings) {
     emptyPages = 0;
     switched = false;
     hasPosts = false;
+    hidesNext = false;
     hasKept = false;
   }
 
@@ -318,6 +366,7 @@ export function run(settings: FilterSettings) {
     let hasFollowed = false;
     // Posts of ads that stay in the data, but that the page hides because they are Reels.
     const hiddenAds: Media[] = [];
+    const repeated: Edge[] = [];
     const adPostOf = (edge: Edge) => edge?.node?.ad?.items?.[0] || edge?.node?.ad?.media;
     const edges = feed.edges.filter((edge) => {
       const node = edge?.node || {};
@@ -338,7 +387,10 @@ export function run(settings: FilterSettings) {
         hasFollowed = true;
         // The Following posts start from the top, so skip those the homepage already had.
         const id = String(node.media.pk || node.media.id);
-        if (switched && homePosts[id]) return false;
+        if (switched && homePosts[id]) {
+          repeated.push(edge);
+          return false;
+        }
         if (!switched) homePosts[id] = true;
       }
       const post = media || adPostOf(edge);
@@ -350,16 +402,37 @@ export function run(settings: FilterSettings) {
       if (!media) hiddenAds.push(post);
       return !media;
     });
-    const added = edges.some(
-      (edge) =>
-        edge?.node && !edge.node.end_of_feed_demarcator && !hiddenAds.includes(adPostOf(edge)!),
-    );
+    const isItem = (edge: Edge) => !!edge?.node && !edge.node.end_of_feed_demarcator;
+    const shown = edges.filter((edge) => isItem(edge) && !hiddenAds.includes(adPostOf(edge)!));
+    const added = shown.length > 0;
+    const wasSearching = hasPosts && hidesNext && blockedPages > 0 && !ended && !restarted;
     hasPosts ||= added;
+    // Whatever comes after the last one to see was hidden, except for posts seen before.
+    const next = feed.edges.slice(added ? feed.edges.lastIndexOf(shown[shown.length - 1]) + 1 : 0);
+    const hides = next.some((edge) => isItem(edge) && !repeated.includes(edge));
+    hidesNext = hides || (!added && hidesNext);
     blockedPages = added ? 0 : blockedPages + 1;
     const codeOf = (edge: Edge) => (edge?.node?.media || edge?.node?.explore_story?.media)?.code;
     // A post that was hidden may be allowed by now, such as after following its account.
     for (const edge of edges) keptPosts.delete(codeOf(edge)!);
-    if (edges.length) lastPost = codeOf(edges[edges.length - 1]);
+    const seen = edges.filter((edge) => !hiddenAds.includes(adPostOf(edge)!));
+    // These go into the page's styles.
+    const linkCode = (edge: Edge) => {
+      const code = codeOf(edge) || adPostOf(edge)?.code;
+      return code && /^[\w-]+$/.test(code) ? code : undefined;
+    };
+    const links = seen.flatMap((edge) => linkCode(edge) || []);
+    const drawn = links.map((code) => `article a[href*="/${code}/"]`).join();
+    arriving = added && wasSearching ? drawn : '';
+    if (arriving) {
+      const current = arriving;
+      setTimeout(() => {
+        if (arriving !== current) return;
+        arriving = '';
+        applyCss(classify(location.pathname).page);
+      }, 2000);
+    }
+    if (seen.length) lastPost = linkCode(seen[seen.length - 1]);
     // Instagram also replaces the homepage if the filters leave nothing of its first posts. Until
     // there is something to see, keep one blocked post in the data and hide it on the page. A hidden
     // ad is already there, and will do if there is no such post.
@@ -383,10 +456,19 @@ export function run(settings: FilterSettings) {
     // Ask for the Following posts by itself only once, in case that request is not recognised.
     const isNeeded = !added || (settings.followingOnly && caughtUp && !switched && restarted);
     waiting = ended ? 'no' : isNeeded ? 'yes' : 'if-short';
-    // Be quick the first time, also after a refresh. After that, leave time between requests.
+    // Be quick while there is nothing new to see, and most of all the first time, also after a
+    // refresh. After many blocked pages, leave more time between requests.
+    const now = Date.now();
+    blockedTimes = blockedTimes.filter((time) => now - time < 60_000);
+    if (!added) blockedTimes.push(now);
     const isFirst = nudges <= (restarted ? 1 : 0);
-    nextNudge = Date.now() + (isNeeded && isFirst ? 250 : 1900);
-    settlesAt = nextNudge;
+    let wait = 1900;
+    if (blockedTimes.length < MOST_QUICK_PAGES) {
+      if (isNeeded && isFirst) wait = 250;
+      else if (!added) wait = 500;
+    }
+    nextNudge = now + wait;
+    settlesAt = now + 1900;
     nudges = 0;
     restarted = false;
     applyCss(classify(location.pathname).page);
@@ -455,12 +537,14 @@ export function run(settings: FilterSettings) {
   function nudge() {
     if (waiting === 'no' || isOver() || location.pathname !== '/') {
       stopNudging();
+      // It may have given up, and then no longer says that it is looking.
+      applyCss(classify(location.pathname).page);
       return;
     }
     // Give loading from the top more time, but not forever.
     const extra = topRequests.some(isLoading) ? 20_000 : 0;
     // Not while the user is scrolling either.
-    if (Date.now() < Math.max(nextNudge + extra, lastMoved + 900)) return;
+    if (isTouched || Date.now() < Math.max(nextNudge + extra, lastMoved + 250)) return;
     // With posts to see, the user can scroll, unless they all fit on the screen.
     if (waiting === 'if-short') {
       const canScroll = document.documentElement.scrollHeight > window.innerHeight;
@@ -494,6 +578,16 @@ export function run(settings: FilterSettings) {
   if (anyFilter) {
     const moved = (event: Event) => {
       lastMoved = Date.now();
+      if (event.type.startsWith('touch')) {
+        // The fingers that are still down.
+        isTouched = !!(event as TouchEvent).touches?.length;
+        // If the page removes what was touched, the end of the touch only gets there.
+        if (event.type === 'touchstart') {
+          for (const name of ['touchend', 'touchcancel']) {
+            event.target?.addEventListener(name, moved, { passive: true });
+          }
+        }
+      }
       // The page can scroll by itself, also because of a nudge.
       if (!event.isTrusted || event.type === 'scroll') return;
       const wasOver = isOver();
@@ -501,8 +595,10 @@ export function run(settings: FilterSettings) {
       if (!wasOver) return;
       nudges = 0;
       startNudging();
+      applyCss(classify(location.pathname).page);
     };
-    for (const name of ['touchstart', 'touchmove', 'touchend', 'wheel', 'keydown', 'scroll']) {
+    const touches = ['touchstart', 'touchmove', 'touchend', 'touchcancel'];
+    for (const name of [...touches, 'wheel', 'keydown', 'scroll']) {
       window.addEventListener(name, moved, { capture: true, passive: true });
     }
   }

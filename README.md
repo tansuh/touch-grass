@@ -33,8 +33,8 @@ You can combine these and change them at any time with the **Filters** button.
 - With **Block Reels** on and **Allow reels from friends** off, tapping a reel in a chat may briefly
   show a blank page and reload the chat. With both on, the reel opens on a page of its own, which also
   takes a moment to load.
-- If your filters hide all of the latest posts, the homepage stops looking for more after a while and
-  says "No posts to show".
+- If your filters hide many posts in a row, the homepage says that it is looking for others. It stops
+  after a while and says "No posts to show", or "No more posts to show" below the posts you can see.
 - On Android, "Log in with Facebook" probably won't work, and you cannot pull down to refresh.
 - On Android, keep **Android System WebView** updated in the Play Store. On old versions the filters
   can start too late.
