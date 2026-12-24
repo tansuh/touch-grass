@@ -9,12 +9,21 @@ const OFF: FilterSettings = {
   blockReels: false,
   allowReelsFromFriends: true,
   followingOnly: false,
-  blockVerified: false,
 };
 const BLOCK_REELS = { ...OFF, blockReels: true };
 const NO_REELS_AT_ALL = { ...BLOCK_REELS, allowReelsFromFriends: false };
 const FOLLOWING_ONLY = { ...OFF, followingOnly: true };
-const BLOCK_VERIFIED = { ...OFF, blockVerified: true };
+
+/** A reply that is not just feed data, such as an error. */
+class Raw {
+  constructor(
+    readonly body: string,
+    readonly status = 200,
+    readonly headers: Record<string, string> = {},
+  ) {}
+}
+type Reply = object | 'fail';
+type Variables = { after: string | null; variant: string; data: { pagination_source: string } };
 
 /** Serves the same stand-in page for every address, with the filter script ahead of its content. */
 class Site {
@@ -23,8 +32,13 @@ class Site {
   /** Addresses of the pages that were loaded, and the bodies of the data requests that were sent. */
   loads: string[] = [];
   dataRequests: string[] = [];
-  /** What the data requests get, in order. After the last one, it repeats. A promise is a slow reply. */
-  replies: (object | 'fail' | Promise<object | 'fail'>)[] = [{}];
+  /** The method and headers of those requests. */
+  dataHeaders: Record<string, string>[] = [];
+  /**
+   * What the data requests get, in order. After the last one, it repeats. A promise is a slow reply. A
+   * function makes a new reply each time, as every page of the real feed ends at another position.
+   */
+  replies: (Reply | Promise<Reply> | ((variables: Variables) => Reply | Promise<Reply>))[] = [{}];
   /** What the script told the app. */
   messages: string[] = [];
 
@@ -41,8 +55,12 @@ class Site {
         // A picture that never finishes.
         if (url.pathname === '/never.png') return;
         this.dataRequests.push(request.postData() ?? '');
-        const reply = await this.replies[Math.min(this.dataRequests.length, this.replies.length) - 1];
-        return reply === 'fail' ? route.abort() : route.fulfill({ json: reply });
+        this.dataHeaders.push({ ...request.headers(), method: request.method() });
+        const next = this.replies[Math.min(this.dataRequests.length, this.replies.length) - 1];
+        const reply = await (typeof next === 'function' ? next(this.asked(-1)) : next);
+        if (reply === 'fail') return route.abort();
+        if (reply instanceof Raw) return route.fulfill({ contentType: 'text/plain', ...reply });
+        return route.fulfill({ json: reply });
       }
       this.loads.push(url.pathname);
       // A page that keeps loading must fail its test, not go on until the time is up.
@@ -62,6 +80,11 @@ class Site {
     // The page never finishes loading while one of its pictures does not.
     const waitUntil = body.includes('/never.png') ? 'domcontentloaded' : 'load';
     await this.page.goto(ORIGIN + path, { waitUntil });
+  }
+
+  /** What a data request asked for. */
+  asked(index: number): Variables {
+    return JSON.parse(new URLSearchParams(this.dataRequests.at(index)).get('variables') ?? '{}');
   }
 
   /** In-page navigation, the way Instagram moves between most pages. */
@@ -914,12 +937,12 @@ test('loads more on the homepage without waiting for a touch', async ({ site, pa
   expect(await page.evaluate('scrollY')).toBeLessThan(5);
 });
 
-test('loads more when the first posts are all from verified accounts', async ({ site, page }) => {
-  const media = { id: '1', code: 'AAA', product_type: 'feed', user: { pk: '7', is_verified: true } };
-  const friend = { id: '2', code: 'BBB', product_type: 'feed', user: { pk: '8', is_verified: false } };
+test('loads more when the first posts are all Reels', async ({ site, page }) => {
+  const media = { id: '1', code: 'AAA', product_type: 'clips', user: { pk: '7' } };
+  const friend = { id: '2', code: 'BBB', product_type: 'feed', user: { pk: '8' } };
   const data = (post: object) =>
     JSON.stringify({ xdt_api__v1__feed__timeline__connection: { edges: [{ node: { media: post } }] } });
-  const body = `<main><p>Stories</p><article>Celebrity <a href="/star/p/AAA/">Post</a></article>
+  const body = `<main><p>Stories</p><article>Dance <a href="/star/p/AAA/">Post</a></article>
     <div style="height: 3000px"></div></main>
     <script>
       JSON.parse('${data(media)}');
@@ -930,7 +953,7 @@ test('loads more when the first posts are all from verified accounts', async ({ 
         request.send('more');
       }, { once: true });
     </script>`;
-  await site.open('/', BLOCK_VERIFIED, body);
+  await site.open('/', BLOCK_REELS, body);
   await expect(page.getByText('Stories')).toBeVisible();
   await expect(page.locator('article')).toBeHidden();
   await expect.poll(() => site.dataRequests).toEqual(['more']);
@@ -939,8 +962,8 @@ test('loads more when the first posts are all from verified accounts', async ({ 
 });
 
 test.describe('a blocked post that stays on the homepage', () => {
-  const by = (code: string, is_verified: boolean) => ({
-    node: { media: { id: code, code, product_type: 'feed', user: { pk: `u-${code}`, is_verified } } },
+  const by = (code: string, isReel: boolean) => ({
+    node: { media: { id: code, code, product_type: isReel ? 'clips' : 'feed', user: { pk: `u-${code}` } } },
   });
   const data = (...edges: object[]) =>
     JSON.stringify({ xdt_api__v1__feed__timeline__connection: { edges } });
@@ -960,7 +983,7 @@ test.describe('a blocked post that stays on the homepage', () => {
 
   for (const more of [false, true]) {
     test(`stays hidden during a refresh${more ? ', also after more posts' : ''}`, async ({ site, page }) => {
-      await site.open('/', BLOCK_VERIFIED, body);
+      await site.open('/', BLOCK_REELS, body);
       if (more) await receive(page, by('BBB', true), by('CCC', false));
       await refresh(page);
       await site.push('/someone/');
@@ -972,7 +995,7 @@ test.describe('a blocked post that stays on the homepage', () => {
   }
 
   test('is shown once the filters allow it', async ({ site, page }) => {
-    await site.open('/', BLOCK_VERIFIED, body);
+    await site.open('/', BLOCK_REELS, body);
     await refresh(page);
     await expect(page.locator('article')).toBeHidden();
     await receive(page, by('AAA', false));
@@ -982,15 +1005,21 @@ test.describe('a blocked post that stays on the homepage', () => {
 
 test.describe('a homepage whose posts are blocked', () => {
   let made = 0;
-  /** Feed data with one post for each letter: v is verified, r a Reel, a an ad with a Reel, f a friend, e the end. */
+  /**
+   * Feed data with one post for each letter: r is a Reel, a an ad with a Reel, d another ad, f a friend,
+   * s a stranger, e the end.
+   */
   const feed = (posts: string) => ({
     xdt_api__v1__feed__timeline__connection: {
       edges: [...posts].map((kind) => {
         if (kind === 'e') return { node: { end_of_feed_demarcator: { title: 'All caught up' } } };
         const code = `${kind}${++made}`;
-        const user = { pk: `u-${code}`, is_verified: kind === 'v' };
+        const user = {
+          pk: `u-${code}`,
+          friendship_status: { following: kind !== 's' },
+        };
         const media = { id: code, code, product_type: /[ra]/.test(kind) ? 'clips' : 'feed', user };
-        return { node: kind === 'a' ? { ad: { items: [media] } } : { media } };
+        return { node: /[ad]/.test(kind) ? { ad: { items: [media] } } : { media } };
       }),
       page_info: { has_next_page: true, end_cursor: `position-${++made}` },
     },
@@ -1004,12 +1033,13 @@ test.describe('a homepage whose posts are blocked', () => {
     postHeight?: number;
     variant?: string;
     fromTop?: boolean;
+    method?: string;
   };
   /**
    * Like Instagram, asks for more only after the first scroll, and then when the spinner comes into
    * view. It notices that again after every reply only with `again`. With `fromTop` it starts over
    * instead of asking for more. Another `variant` makes its requests ones that the script does not
-   * recognise.
+   * recognise. The script does not load ahead for requests with another `method` than POST.
    */
   const homepage = (
     posts: string | object,
@@ -1021,6 +1051,7 @@ test.describe('a homepage whose posts are blocked', () => {
       postHeight = 900,
       variant = 'home',
       fromTop = false,
+      method = 'POST',
     }: Options = {},
   ) => `
     <main style="min-height: ${height}"><p>Stories</p><div id="list"></div>
@@ -1047,7 +1078,7 @@ test.describe('a homepage whose posts are blocked', () => {
         if (loading || (after && spinner.hidden)) return;
         loading = true;
         var request = new XMLHttpRequest();
-        request.open('POST', '/graphql/query');
+        request.open('${method}', '/graphql/query');
         request.onerror = function () { loading = false; };
         request.onload = function () {
           loading = false;
@@ -1072,6 +1103,19 @@ test.describe('a homepage whose posts are blocked', () => {
       setTimeout(show, ${delay}, ${JSON.stringify(JSON.stringify(typeof posts === 'string' ? feed(posts) : posts))});
     </script>`;
 
+  /** A reply that arrives when `answer` is called. */
+  function slowReply() {
+    let answer!: (reply: object | 'fail') => void;
+    const reply = new Promise<object | 'fail'>((resolve) => (answer = resolve));
+    return { reply, answer };
+  }
+  /** A reply that never arrives. */
+  const never = () => new Promise<Reply>(() => {});
+  /** Replies with these posts, each time with new ones and another position. */
+  const always = (posts: string) => () => feed(posts);
+  /** Makes the script leave the requests of the page alone, so that it looks for posts the slow way. */
+  const NOT_AHEAD = { method: 'PUT' };
+
   const friend = (page: Page) => page.locator('article').filter({ hasText: /^f/ });
   /** Skips the time that the script leaves between nudges, and gives the page time to react. */
   async function nudge(page: Page, times: number) {
@@ -1082,39 +1126,41 @@ test.describe('a homepage whose posts are blocked', () => {
   }
 
   for (const [name, posts, options] of [
-    ['when its posts arrive late', 'vv', { delay: 2500 }],
+    ['when its posts arrive late', 'rr', { delay: 2500 }],
     ['when it is too short to scroll', 'e', { height: '0' }],
-    ['when a picture never finishes', 'vv', { extra: '<img src="/never.png">' }],
+    ['when a picture never finishes', 'rr', { extra: '<img src="/never.png">' }],
   ] as const) {
     test(`loads more ${name}`, async ({ site, page }) => {
-      site.replies = [feed('f')];
-      await site.open('/', { ...BLOCK_VERIFIED, followingOnly: true }, homepage(posts, options));
+      site.replies = [feed('f'), never];
+      await site.open('/', { ...BLOCK_REELS, followingOnly: true }, homepage(posts, options));
       await expect(friend(page)).toBeVisible({ timeout: 6000 });
       await expect.poll(() => page.evaluate('scrollY')).toBe(0);
-      expect(site.dataRequests).toHaveLength(1);
+      // The second one loads ahead.
+      expect(site.dataRequests).toHaveLength(2);
     });
   }
 
   test('loads more until there is a post to see, also after a refresh', async ({ site, page }) => {
     await page.clock.install();
-    site.replies = [feed('vv'), feed('vv'), feed('ff'), feed('vv'), feed('vv'), feed('f')];
-    await site.open('/', BLOCK_VERIFIED, homepage('vv', { height: '0' }));
+    site.replies = [feed('rr'), feed('rr'), feed('ff'), never, feed('rr'), feed('rr'), feed('f'), never];
+    await site.open('/', BLOCK_REELS, homepage('rr', { height: '0' }));
     await nudge(page, 4);
     await expect(friend(page)).toHaveCount(2);
-    expect(site.dataRequests).toHaveLength(3);
+    // The last one loads ahead.
+    expect(site.dataRequests).toHaveLength(4);
 
-    await page.evaluate('load(null)');
+    await page.evaluate('loading = false; load(null)');
     await expect(friend(page)).toHaveCount(0);
     await nudge(page, 3);
     await expect(friend(page)).toBeVisible();
-    expect(site.dataRequests).toHaveLength(6);
+    expect(site.dataRequests).toHaveLength(8);
     expect(await page.evaluate('scrollY')).toBe(0);
   });
 
   test('loads more again when a refresh fails', async ({ site, page }) => {
     await page.clock.install();
-    site.replies = ['fail', feed('f')];
-    await site.open('/', BLOCK_VERIFIED, homepage('vv'));
+    site.replies = ['fail', feed('f'), never];
+    await site.open('/', BLOCK_REELS, homepage('rr'));
     await page.evaluate('load(null)');
     await expect.poll(() => site.dataRequests.length).toBe(1);
     await nudge(page, 2);
@@ -1123,7 +1169,7 @@ test.describe('a homepage whose posts are blocked', () => {
 
   test('loads more again when a request after the caught up message fails', async ({ site, page }) => {
     await page.clock.install();
-    site.replies = ['fail', feed('f')];
+    site.replies = ['fail', feed('f'), never];
     await site.open('/', FOLLOWING_ONLY, homepage('e'));
     await nudge(page, 3);
     await expect(friend(page)).toBeVisible();
@@ -1131,27 +1177,36 @@ test.describe('a homepage whose posts are blocked', () => {
 
   test('loads more while its posts do not fill the screen, at most ten times', async ({ site, page }) => {
     await page.clock.install();
-    site.replies = [feed('f'.repeat(10))];
-    await site.open('/', BLOCK_VERIFIED, homepage('f', { height: '0', postHeight: 100 }));
+    site.replies = [always('f'.repeat(10))];
+    await site.open('/', BLOCK_REELS, homepage('f', { height: '0', postHeight: 100 }));
     await nudge(page, 4);
-    expect(site.dataRequests).toHaveLength(1);
+    expect(await page.evaluate('nudges')).toBe(1);
+    // Those that load ahead reach a few screens below the first one.
+    const requests = site.dataRequests.length;
+    expect(requests).toBeLessThanOrEqual(5);
+    await nudge(page, 4);
+    expect(site.dataRequests).toHaveLength(requests);
 
-    site.replies = [feed('f')];
-    await site.open('/', BLOCK_VERIFIED, homepage('f', { height: '0', postHeight: 1 }));
-    await nudge(page, 14);
-    expect(site.dataRequests).toHaveLength(11);
+    site.replies = [always('f')];
+    for (const options of [NOT_AHEAD, {}]) {
+      site.dataRequests = [];
+      await site.open('/', BLOCK_REELS, homepage('f', { height: '0', postHeight: 1, ...options }));
+      await nudge(page, 14);
+      expect(await page.evaluate('nudges')).toBeLessThanOrEqual(11);
+      // Ahead, at most 30 at once and then one every two seconds, in about 160 seconds.
+      expect(site.dataRequests.length).toBeLessThanOrEqual(options === NOT_AHEAD ? 11 : 110);
+    }
   });
 
   for (const [name, posts] of [
-    ['from verified accounts', 'v'],
     ['Reels', 'r'],
     ['ads with Reels', 'a'],
     ['Reels, some in ads', 'arr'],
   ]) {
     test(`says so when they are all ${name}`, async ({ site, page }) => {
       await page.clock.install();
-      site.replies = [feed(posts + posts)];
-      await site.open('/', { ...BLOCK_REELS, blockVerified: true }, homepage(posts, { again: posts !== 'v' }));
+      site.replies = [always(posts + posts)];
+      await site.open('/', BLOCK_REELS, homepage(posts, { again: true }));
       await nudge(page, 14);
       expect(site.dataRequests).toHaveLength(9);
       await expect(page.locator('#spinner')).toBeHidden();
@@ -1185,8 +1240,8 @@ test.describe('a homepage whose posts are blocked', () => {
 
   test('looks for posts again when it is opened again after it ended', async ({ site, page }) => {
     await page.clock.install();
-    site.replies = [...Array(10).fill(feed('v')), feed('f')];
-    await site.open('/', BLOCK_VERIFIED, homepage('v', { again: true }));
+    site.replies = [...Array(10).fill(always('r')), feed('f'), never];
+    await site.open('/', BLOCK_REELS, homepage('r', { again: true }));
     await nudge(page, 4);
     await expect(page.locator('#spinner')).toBeHidden();
     expect(site.dataRequests).toHaveLength(9);
@@ -1197,13 +1252,13 @@ test.describe('a homepage whose posts are blocked', () => {
     await expect.poll(() => site.dataRequests.length).toBeGreaterThan(9);
     await nudge(page, 3);
     await expect(friend(page)).toBeVisible();
-    expect(site.dataRequests).toHaveLength(11);
+    expect(site.dataRequests).toHaveLength(12);
   });
 
   test('says something else below posts to see, also after a refresh that fails', async ({ site, page }) => {
     await page.clock.install();
-    site.replies = ['fail', feed('v')];
-    await site.open('/', BLOCK_VERIFIED, homepage('ff', { again: true }));
+    site.replies = ['fail', always('r')];
+    await site.open('/', BLOCK_REELS, homepage('ff', { again: true }));
     await page.evaluate('load(null)');
     await expect.poll(() => site.dataRequests.length).toBe(1);
     await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
@@ -1247,19 +1302,27 @@ test.describe('a homepage whose posts are blocked', () => {
   test('stops asking when every request fails', async ({ site, page }) => {
     await page.clock.install();
     site.replies = ['fail'];
-    await site.open('/', BLOCK_VERIFIED, homepage('vv'));
+    await site.open('/', BLOCK_REELS, homepage('rr'));
     await nudge(page, 14);
     expect(site.dataRequests).toHaveLength(10);
   });
 
   test('is left alone while it is touched or has posts to see', async ({ site, page }) => {
     await page.clock.install();
-    site.replies = [feed('f')];
-    await site.open('/', BLOCK_VERIFIED, homepage('f'));
-    await nudge(page, 3);
-    expect(await page.evaluate('scrolls')).toBe(0);
+    site.replies = [always('f')];
+    await site.open('/', BLOCK_REELS, homepage('fff'));
+    // Enough time to load ahead what is needed.
+    await nudge(page, 12);
+    // Only a few times, for a request to copy, and not on and on.
+    expect(await page.evaluate('nudges')).toBeLessThanOrEqual(5);
+    expect(await page.evaluate('scrollY')).toBe(0);
+    const before = [await page.evaluate('scrolls'), site.dataRequests.length];
+    await nudge(page, 5);
+    expect([await page.evaluate('scrolls'), site.dataRequests.length]).toEqual(before);
 
-    await site.open('/', BLOCK_VERIFIED, homepage('vv', { delay: 100 }));
+    site.dataRequests = [];
+    site.replies = [feed('f'), never];
+    await site.open('/', BLOCK_REELS, homepage('rr', { delay: 100 }));
     for (let time = 0; time < 6; time++) {
       await page.evaluate(() => {
         const touches = [{ clientX: 9, clientY: 9 }];
@@ -1278,10 +1341,10 @@ test.describe('a homepage whose posts are blocked', () => {
   test('looks for posts again when touched after it gave up without a connection', async ({ site, page }) => {
     await page.clock.install();
     site.replies = ['fail'];
-    await site.open('/', BLOCK_VERIFIED, homepage('vv'));
+    await site.open('/', BLOCK_REELS, homepage('rr'));
     await nudge(page, 14);
     expect(site.dataRequests).toHaveLength(10);
-    site.replies = [feed('f')];
+    site.replies = [...Array(10).fill('fail'), feed('f'), never];
     await nudge(page, 3);
     expect(site.dataRequests).toHaveLength(10);
 
@@ -1290,12 +1353,6 @@ test.describe('a homepage whose posts are blocked', () => {
     await expect(friend(page)).toBeVisible();
   });
 
-  /** A reply that arrives when `answer` is called. */
-  function slowReply() {
-    let answer!: (reply: object | 'fail') => void;
-    const reply = new Promise<object | 'fail'>((resolve) => (answer = resolve));
-    return { reply, answer };
-  }
   /** Asks for posts, also while the page already waits for others, and waits for the request. */
   async function load(site: Site, after: 'null' | 'position') {
     const before = site.dataRequests.length;
@@ -1311,12 +1368,12 @@ test.describe('a homepage whose posts are blocked', () => {
     test(`keeps a post when a refresh arrives ${name}`, async ({ site, page }) => {
       const [refresh, next] = [slowReply(), slowReply()];
       site.replies = [refresh.reply, next.reply, slowReply().reply];
-      await site.open('/', BLOCK_VERIFIED, homepage('ff'));
+      await site.open('/', BLOCK_REELS, homepage('ff'));
       await load(site, 'null');
       await load(site, 'position');
       for (const step of order) {
-        if (step === 'refresh') refresh.answer(feed('v'));
-        else next.answer(step === 'fail' ? 'fail' : feed('v'));
+        if (step === 'refresh') refresh.answer(feed('r'));
+        else next.answer(step === 'fail' ? 'fail' : feed('r'));
         // Without any post in its data, Instagram replaces the whole homepage.
         if (step === 'refresh') await expect(friend(page)).toHaveCount(0);
         else await page.waitForTimeout(300);
@@ -1330,13 +1387,13 @@ test.describe('a homepage whose posts are blocked', () => {
   test('keeps a post from each of two refreshes at once', async ({ site, page }) => {
     const [first, second] = [slowReply(), slowReply()];
     site.replies = [first.reply, second.reply, slowReply().reply];
-    await site.open('/', BLOCK_VERIFIED, homepage('ff'));
+    await site.open('/', BLOCK_REELS, homepage('ff'));
     await load(site, 'null');
     await load(site, 'null');
-    first.answer(feed('v'));
+    first.answer(feed('r'));
     await expect(friend(page)).toHaveCount(0);
     const kept = await page.locator('article').textContent();
-    second.answer(feed('v'));
+    second.answer(feed('r'));
     await expect(page.locator('article')).not.toHaveText(kept!);
     await expect(page.locator('article')).toHaveCount(1);
     await expect(page.locator('article')).toBeHidden();
@@ -1345,8 +1402,8 @@ test.describe('a homepage whose posts are blocked', () => {
   test('says so also if the page ignores the older of two refreshes', async ({ site, page }) => {
     await page.clock.install();
     const [older, newer] = [slowReply(), slowReply()];
-    site.replies = [older.reply, newer.reply, feed('v')];
-    await site.open('/', BLOCK_VERIFIED, homepage('vv', { again: true }));
+    site.replies = [older.reply, newer.reply, always('r')];
+    await site.open('/', BLOCK_REELS, homepage('rr', { again: true }));
     // The page reads the older reply, but does not show it.
     await page.evaluate(() => {
       const variables = { after: null, variant: 'home', data: { pagination_source: 'feed_recs' } };
@@ -1357,9 +1414,9 @@ test.describe('a homepage whose posts are blocked', () => {
     });
     await expect.poll(() => site.dataRequests.length).toBe(1);
     await load(site, 'null');
-    newer.answer(feed('v'));
+    newer.answer(feed('r'));
     await expect(page.locator('article')).toHaveCount(1);
-    older.answer(feed('v'));
+    older.answer(feed('r'));
     await expect.poll(() => page.evaluate('!!window.ignored')).toBe(true);
     await nudge(page, 14);
     await expect(page.locator('#spinner')).toBeHidden();
@@ -1397,18 +1454,18 @@ test.describe('a homepage whose posts are blocked', () => {
       );
 
     test('finds the next one after five blocked pages in a few seconds', async ({ site, page }) => {
-      site.replies = [...pages(5, 'vvvv'), feed('f')];
-      await site.open('/', BLOCK_VERIFIED, homepage('fv'));
+      site.replies = [...pages(5, 'rrrr'), feed('f'), never];
+      await site.open('/', BLOCK_REELS, homepage('fr'));
       await toEnd(page);
       await expect(friend(page)).toHaveCount(2, { timeout: 9000 });
-      expect(site.dataRequests).toHaveLength(6);
+      expect(site.dataRequests).toHaveLength(7);
     });
 
     test('finds the next one when the text pushes the spinner off the screen', async ({ site, page }) => {
       // Posts that grow with the text in them.
       const extra = '<style>article { height: auto !important; padding-top: 900px }</style>';
-      site.replies = [feed('vvvv'), feed('f')];
-      await site.open('/', BLOCK_VERIFIED, homepage('fv', { extra, height: '0' }));
+      site.replies = [feed('rrrr'), feed('f')];
+      await site.open('/', BLOCK_REELS, homepage('fr', { extra, height: '0', ...NOT_AHEAD }));
       await toEnd(page);
       await expect(friend(page)).toHaveCount(2, { timeout: 9000 });
     });
@@ -1418,13 +1475,13 @@ test.describe('a homepage whose posts are blocked', () => {
       const extra = '<style>article { height: auto !important; padding-top: 900px } main { padding-bottom: 48px }</style>';
       for (const [distance, posts, requests] of [[60, 2, 3], [1500, 3, 1]]) {
         const first = slowReply();
-        site.replies = [first.reply, feed('vvvv'), feed('f')];
+        site.replies = [first.reply, feed('rrrr'), feed('f')];
         site.dataRequests = [];
-        await site.open('/', BLOCK_VERIFIED, homepage(posts === 2 ? 'fvvv' : 'fff', { extra, height: '0' }));
+        await site.open('/', BLOCK_REELS, homepage(posts === 2 ? 'frrr' : 'fff', { extra, height: '0', ...NOT_AHEAD }));
         await toEnd(page);
         await expect.poll(() => site.dataRequests.length).toBe(1);
         await page.evaluate((up) => scrollTo(0, document.documentElement.scrollHeight - innerHeight - up), distance);
-        first.answer(feed('vvvv'));
+        first.answer(feed('rrrr'));
         await expect.poll(() => below(page)).toContain(SEARCHING);
         await nudge(page, 5);
         await expect(friend(page)).toHaveCount(posts);
@@ -1435,8 +1492,8 @@ test.describe('a homepage whose posts are blocked', () => {
     test('says that it is looking where the spinner is, without moving that', async ({ site, page }) => {
       await page.clock.install();
       const extra = '<style>article { height: auto !important; padding-top: 900px; overflow: hidden }</style>';
-      site.replies = [feed('v'), slowReply().reply];
-      await site.open('/', BLOCK_VERIFIED, homepage('ff', { extra, height: '0' }));
+      site.replies = [feed('r'), slowReply().reply];
+      await site.open('/', BLOCK_REELS, homepage('ff', { extra, height: '0', ...NOT_AHEAD }));
       await toEnd(page);
       const place = () =>
         page.evaluate(() => {
@@ -1450,8 +1507,8 @@ test.describe('a homepage whose posts are blocked', () => {
 
     test('says that it is looking on the spinner, also when something else is above that', async ({ site, page }) => {
       await page.clock.install();
-      site.replies = [feed('v'), slowReply().reply];
-      await site.open('/', BLOCK_VERIFIED, homepage('ff', { height: '0' }));
+      site.replies = [feed('r'), slowReply().reply];
+      await site.open('/', BLOCK_REELS, homepage('ff', { height: '0', ...NOT_AHEAD }));
       await page.evaluate(() => {
         document.querySelector('#spinner')!.insertAdjacentHTML('beforebegin', '<h2>Suggested for you</h2>');
       });
@@ -1472,13 +1529,16 @@ test.describe('a homepage whose posts are blocked', () => {
 
     test('keeps the text that it is looking in place during a nudge', async ({ site, page }) => {
       await page.clock.install();
-      site.replies = [feed('v'), slowReply().reply];
-      await site.open('/', BLOCK_VERIFIED, homepage('ff', { height: '0' }));
+      site.replies = [feed('r'), slowReply().reply];
+      await site.open('/', BLOCK_REELS, homepage('ff', { height: '0', ...NOT_AHEAD }));
       await toEnd(page);
       await expect.poll(() => below(page)).toContain(SEARCHING);
-      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1));
       const top = () => page.evaluate(() => document.querySelector('#spinner')!.getBoundingClientRect().top + scrollY);
-      const place = await top();
+      const first = await top();
+      // Far enough ahead that the clock is not past it by the time it pauses.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 200));
+      // Either moment can be during a nudge, but not both.
+      const place = Math.min(first, await top());
       /** The top and bottom of the text in a picture of the spinner's place, as CSS cannot tell. */
       const textPlace = async () => {
         // A nudge scrolls by a pixel.
@@ -1520,8 +1580,8 @@ test.describe('a homepage whose posts are blocked', () => {
 
     test('stops saying that it is looking when it gives up, until it is touched', async ({ site, page }) => {
       await page.clock.install();
-      site.replies = [feed('v'), 'fail'];
-      await site.open('/', BLOCK_VERIFIED, homepage('f'));
+      site.replies = [feed('r'), 'fail'];
+      await site.open('/', BLOCK_REELS, homepage('f', NOT_AHEAD));
       await toEnd(page);
       await expect.poll(() => below(page)).toContain(SEARCHING);
       await expect(page.locator('#spinner')).toHaveCSS('opacity', '0');
@@ -1535,7 +1595,6 @@ test.describe('a homepage whose posts are blocked', () => {
     for (const [name, settings] of [
       ['Block Reels', BLOCK_REELS],
       ['Only people I follow', FOLLOWING_ONLY],
-      ['Block verified accounts', BLOCK_VERIFIED],
     ] as const) {
       for (const [kind, posts, more] of [
         ['an empty last page', '', false],
@@ -1561,8 +1620,8 @@ test.describe('a homepage whose posts are blocked', () => {
     }
 
     test('finds the next one while the user keeps swiping', async ({ site, page }) => {
-      site.replies = [feed('vvvv'), feed('f')];
-      await site.open('/', BLOCK_VERIFIED, homepage('fv'));
+      site.replies = [feed('rrrr'), feed('f'), never];
+      await site.open('/', BLOCK_REELS, homepage('fr'));
       await toEnd(page);
       for (let time = 0; time < 10; time++) {
         await touch(page, 'touchstart', 1);
@@ -1574,17 +1633,17 @@ test.describe('a homepage whose posts are blocked', () => {
     });
 
     for (const [name, settings] of [
-      ['Block verified accounts', BLOCK_VERIFIED],
+      ['Block Reels', BLOCK_REELS],
       ['Only people I follow', FOLLOWING_ONLY],
-      ['all filters', { ...NO_REELS_AT_ALL, followingOnly: true, blockVerified: true }],
+      ['all filters', { ...NO_REELS_AT_ALL, followingOnly: true }],
     ] as const) {
       test(`says so when there are no more with ${name}`, async ({ site, page }) => {
-        const strangers = feed('vrv');
+        const strangers = feed('rrr');
         for (const { node } of strangers.xdt_api__v1__feed__timeline__connection.edges) {
           Object.assign(node.media!.user, { friendship_status: { following: false } });
         }
         await page.clock.install();
-        site.replies = [settings.followingOnly ? strangers : feed('v')];
+        site.replies = [settings.followingOnly ? strangers : always('r')];
         await site.open('/', settings, homepage('f'));
         await toEnd(page);
         await nudge(page, 14);
@@ -1601,7 +1660,7 @@ test.describe('a homepage whose posts are blocked', () => {
       const last = feed('f');
       last.xdt_api__v1__feed__timeline__connection.page_info.has_next_page = false;
       site.replies = [last];
-      await site.open('/', BLOCK_VERIFIED, homepage('ff'));
+      await site.open('/', BLOCK_REELS, homepage('ff'));
       await toEnd(page);
       await expect(friend(page)).toHaveCount(3);
       expect(await below(page)).toBe('');
@@ -1609,8 +1668,8 @@ test.describe('a homepage whose posts are blocked', () => {
 
     test('does not ask for more while a finger is down', async ({ site, page }) => {
       await page.clock.install();
-      site.replies = [feed('v'), feed('v'), feed('f')];
-      await site.open('/', BLOCK_VERIFIED, homepage('f'));
+      site.replies = [feed('r'), feed('r'), feed('f')];
+      await site.open('/', BLOCK_REELS, homepage('f', NOT_AHEAD));
       await toEnd(page);
       await expect.poll(() => site.dataRequests.length).toBe(1);
       await touch(page, 'touchstart', 1);
@@ -1624,7 +1683,7 @@ test.describe('a homepage whose posts are blocked', () => {
 
       // A touch goes on where it started, also after the page removes that post.
       site.replies = [feed('f')];
-      await site.open('/', BLOCK_VERIFIED, homepage('vv', { delay: 100 }));
+      await site.open('/', BLOCK_REELS, homepage('rr', { delay: 100, ...NOT_AHEAD }));
       const requests = site.dataRequests.length;
       await page.evaluate(() => {
         const post = document.body.appendChild(document.createElement('p'));
@@ -1640,9 +1699,9 @@ test.describe('a homepage whose posts are blocked', () => {
 
     test('slows down after twenty blocked pages in a minute', async ({ site, page }) => {
       await page.clock.install();
-      site.replies = [feed('v')];
-      await site.open('/', BLOCK_VERIFIED, homepage('f'));
-      const receive = () => page.evaluate((text) => void JSON.parse(text), JSON.stringify(feed('v')));
+      site.replies = [feed('r')];
+      await site.open('/', BLOCK_REELS, homepage('f', NOT_AHEAD));
+      const receive = () => page.evaluate((text) => void JSON.parse(text), JSON.stringify(feed('r')));
       /** How long after a blocked page the next nudge comes. */
       const wait = async () => {
         // A post to see first, so that ten blocked pages in a row do not end the feed.
@@ -1676,8 +1735,8 @@ test.describe('a homepage whose posts are blocked', () => {
       // Posts that grow with the text in them.
       const extra = '<style>article { height: auto !important; padding-top: 900px }</style>';
       const next = slowReply();
-      site.replies = [feed('v'), feed('v'), next.reply, slowReply().reply];
-      await site.open('/', BLOCK_VERIFIED, homepage('ff', { extra, height: '0' }));
+      site.replies = [feed('r'), feed('r'), next.reply, slowReply().reply];
+      await site.open('/', BLOCK_REELS, homepage('ff', { extra, height: '0', ...NOT_AHEAD }));
       // Like React, draw the posts some time after reading them.
       await page.evaluate(() => {
         const page = window as any;
@@ -1739,8 +1798,8 @@ test.describe('a homepage whose posts are blocked', () => {
     test('stops saying that it is looking if the page never draws the next one', async ({ site, page }) => {
       await page.clock.install();
       const next = slowReply();
-      site.replies = [feed('v'), next.reply];
-      await site.open('/', BLOCK_VERIFIED, homepage('f'));
+      site.replies = [feed('r'), next.reply];
+      await site.open('/', BLOCK_REELS, homepage('f', NOT_AHEAD));
       await toEnd(page);
       await nudge(page, 2);
       expect(await below(page)).toContain(SEARCHING);
@@ -1752,19 +1811,19 @@ test.describe('a homepage whose posts are blocked', () => {
       expect(await below(page)).toBe('');
     });
 
-    for (const [name, settings, last] of [
-      ['an ad', BLOCK_VERIFIED, /^a/],
-      ['a post before a hidden ad', BLOCK_REELS, /^f/],
+    for (const [name, posts, last] of [
+      ['an ad', 'fd', /^d/],
+      ['a post before a hidden ad', 'fa', /^f/],
     ] as const) {
       test(`says so below ${name}`, async ({ site, page }) => {
         await page.clock.install();
-        site.replies = [feed(settings.blockReels ? 'r' : 'v')];
-        await site.open('/', settings, homepage('fa'));
+        site.replies = [always('r')];
+        await site.open('/', BLOCK_REELS, homepage(posts));
         await toEnd(page);
         await nudge(page, 14);
         const texts = await page
           .locator('article:visible')
-          .evaluateAll((posts) => posts.map((post) => [post.textContent, getComputedStyle(post, '::after').content]));
+          .evaluateAll((articles) => articles.map((post) => [post.textContent, getComputedStyle(post, '::after').content]));
         expect(texts.at(-1)![0]).toMatch(last);
         expect(texts.at(-1)![1]).toContain(STOPPED);
         expect(await below(page)).not.toContain(',');
@@ -1774,12 +1833,12 @@ test.describe('a homepage whose posts are blocked', () => {
     test('finds the next one after the page removed the last one', async ({ site, page }) => {
       await page.clock.install();
       const next = slowReply();
-      site.replies = [next.reply, feed('v'), feed('f')];
-      await site.open('/', BLOCK_VERIFIED, homepage('ff'));
+      site.replies = [next.reply, feed('r'), feed('f'), never];
+      await site.open('/', BLOCK_REELS, homepage('ff'));
       await toEnd(page);
       await expect.poll(() => site.dataRequests.length).toBe(1);
       await page.evaluate(() => document.querySelectorAll('article')[1].remove());
-      next.answer(feed('v'));
+      next.answer(feed('r'));
       await nudge(page, 4);
       await expect(friend(page)).toHaveCount(2);
     });
@@ -1788,8 +1847,8 @@ test.describe('a homepage whose posts are blocked', () => {
       await page.clock.install();
       const odd = feed('ff');
       odd.xdt_api__v1__feed__timeline__connection.edges[1].node.media!.code = 'x"]){}main{display:none}';
-      site.replies = [feed('v')];
-      await site.open('/', BLOCK_VERIFIED, homepage(odd));
+      site.replies = [always('r')];
+      await site.open('/', BLOCK_REELS, homepage(odd));
       await toEnd(page);
       await nudge(page, 14);
       await expect(page.locator('main')).toBeVisible();
@@ -1798,8 +1857,8 @@ test.describe('a homepage whose posts are blocked', () => {
 
     test('says so where the last post was, if the page removed it', async ({ site, page }) => {
       await page.clock.install();
-      site.replies = [feed('v')];
-      await site.open('/', BLOCK_VERIFIED, homepage('ff'));
+      site.replies = [always('r')];
+      await site.open('/', BLOCK_REELS, homepage('ff'));
       await toEnd(page);
       await nudge(page, 14);
       expect(await below(page)).toContain(STOPPED);
@@ -1811,7 +1870,7 @@ test.describe('a homepage whose posts are blocked', () => {
   test('is not nudged during a refresh, unless that takes too long', async ({ site, page }) => {
     await page.clock.install();
     site.replies = [slowReply().reply];
-    await site.open('/', BLOCK_VERIFIED, homepage('vv'));
+    await site.open('/', BLOCK_REELS, homepage('rr'));
     await expect(page.locator('article')).toHaveCount(1);
     await page.evaluate('loading = false; load(null)');
     const before = await page.evaluate<number>('nudges');
@@ -1824,16 +1883,28 @@ test.describe('a homepage whose posts are blocked', () => {
   test('goes on with the same followed posts after a refresh that fails', async ({ site, page }) => {
     const posts = feed('f');
     const position = posts.xdt_api__v1__feed__timeline__connection.page_info.end_cursor;
-    site.replies = [posts, 'fail', feed('f')];
+    site.replies = [
+      ({ after, variant }) => {
+        if (variant === 'home') return 'fail';
+        return after === null ? posts : after === position ? feed('f') : never();
+      },
+    ];
     await site.open('/', FOLLOWING_ONLY, homepage('ff'));
     await expect(friend(page)).toHaveCount(2);
-    await load(site, 'position');
+    await page.evaluate('load(position)');
     await expect(friend(page)).toHaveCount(3);
+    await expect.poll(() => site.dataRequests.length).toBe(3);
     await load(site, 'null');
     await page.waitForTimeout(300);
-    await load(site, 'position');
-    const sent = JSON.parse(new URLSearchParams(site.dataRequests[2]).get('variables') ?? '');
-    expect(sent).toMatchObject({ after: position, variant: 'following' });
+    await page.evaluate('loading = false; load(position)');
+    await expect(friend(page)).toHaveCount(4);
+    const sent = site.dataRequests.map((_, index) => site.asked(index));
+    const next = sent.filter(({ variant }) => variant !== 'home');
+    expect(next.slice(0, 2)).toMatchObject([
+      { after: null, variant: 'following' },
+      { after: position, variant: 'following' },
+    ]);
+    expect(next.filter(({ after }) => after === null)).toHaveLength(1);
   });
 
   test('leaves followed posts on the page when a next page repeats them during a refresh', async ({
@@ -1841,52 +1912,641 @@ test.describe('a homepage whose posts are blocked', () => {
     page,
   }) => {
     const posts = feed('ff');
-    const [next, refresh] = [slowReply(), slowReply()];
-    site.replies = [next.reply, refresh.reply];
+    const next = slowReply();
+    site.replies = [
+      next.reply,
+      never,
+      // What comes after the repeated ones.
+      feed('f'),
+      never,
+    ];
     await site.open('/', FOLLOWING_ONLY, homepage(posts));
     await expect(friend(page)).toHaveCount(2);
+    const codes = await friend(page).allTextContents();
     await load(site, 'position');
     await load(site, 'null');
     next.answer(posts);
-    await expect.poll(() => page.evaluate('loading')).toBe(false);
-    await expect(page.locator('article:visible')).toHaveCount(2);
+    await expect(page.locator('article:visible')).toHaveCount(3);
+    expect((await friend(page).allTextContents()).slice(0, 2)).toEqual(codes);
   });
 
   test('shows followed posts that a next page already had during a refresh', async ({ site, page }) => {
     const [next, refresh] = [slowReply(), slowReply()];
     const posts = feed('f');
-    site.replies = [feed('f'), next.reply, refresh.reply, posts];
+    let starts = 0;
+    site.replies = [
+      ({ after, variant }) => {
+        if (variant === 'home') return refresh.reply;
+        if (after === null) return starts++ ? posts : feed('f');
+        return starts > 1 ? never() : next.reply;
+      },
+    ];
     await site.open('/', FOLLOWING_ONLY, homepage('ff'));
     await expect(friend(page)).toHaveCount(2);
-    await load(site, 'position');
+    await page.evaluate('load(position)');
     await expect(friend(page)).toHaveCount(3);
-    await load(site, 'position');
+    await page.evaluate('load(position)');
     await load(site, 'null');
     next.answer(posts);
     await expect(friend(page)).toHaveCount(4);
     refresh.answer(feed('ff'));
     await expect(friend(page)).toHaveCount(2);
-    await load(site, 'position');
+    await page.evaluate('loading = false; load(position)');
     await expect(friend(page)).toHaveCount(3);
   });
 
-  test('keeps the posts to see in place while it loads more', async ({ site, page }) => {
-    await page.clock.install();
-    site.replies = [feed('vv'), feed('vv'), feed('f')];
-    await site.open('/', BLOCK_VERIFIED, homepage('ff'));
-    await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
-    await expect.poll(() => site.dataRequests.length).toBe(1);
-    await page.waitForTimeout(100);
-    await page.evaluate(() => {
-      const post = document.querySelectorAll('article')[1];
-      const top = post.getBoundingClientRect().top;
-      const moves: number[] = ((window as any).moves = []);
-      addEventListener('scroll', () => moves.push(Math.abs(post.getBoundingClientRect().top - top)));
+  for (const [name, options] of [['', {}], [', also the slow way', NOT_AHEAD]] as const) {
+    test(`keeps the posts to see in place while it loads more${name}`, async ({ site, page }) => {
+      await page.clock.install();
+      const next = slowReply();
+      site.replies = [feed('rr'), next.reply, feed('f'), never];
+      await site.open('/', BLOCK_REELS, homepage('ff', options));
+      await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+      await expect.poll(() => site.dataRequests.length).toBeGreaterThan(0);
+      await page.waitForTimeout(100);
+      await page.evaluate(() => {
+        const post = document.querySelectorAll('article')[1];
+        const top = post.getBoundingClientRect().top;
+        const moves: number[] = ((window as any).moves = []);
+        const check = () => moves.push(Math.abs(post.getBoundingClientRect().top - top));
+        addEventListener('scroll', check);
+        setInterval(check, 50);
+      });
+      next.answer(feed('rr'));
+      await nudge(page, 3);
+      await expect(friend(page)).toHaveCount(3);
+      const moves = await page.evaluate<number[]>('moves');
+      expect(moves.length).toBeGreaterThan(1);
+      expect(Math.max(...moves)).toBeLessThanOrEqual(1);
     });
-    await nudge(page, 2);
-    const moves = await page.evaluate<number[]>('moves');
-    expect(moves.length).toBeGreaterThan(1);
-    expect(Math.max(...moves)).toBeLessThanOrEqual(1);
+  }
+
+  test.describe('posts that are loaded ahead', () => {
+    type Feed = ReturnType<typeof feed>;
+    const feedOf = (data: Feed) => data.xdt_api__v1__feed__timeline__connection;
+    const codesOf = (data: Feed, allowed = /^f/) =>
+      feedOf(data).edges.flatMap(({ node }) => {
+        const code = (node.media ?? node.ad?.items[0])?.code;
+        return code && allowed.test(code) ? [code] : [];
+      });
+    /** The pages of a feed. The position of each one is its number, and the last one ends the feed. */
+    const book = (...posts: string[]) => {
+      const pages = posts.map(feed);
+      pages.forEach((page, index) => {
+        feedOf(page).page_info = { has_next_page: index < pages.length - 1, end_cursor: `${index}` };
+      });
+      return pages;
+    };
+    /** Replies with the page after the position that is asked for. The first page is in the homepage. */
+    const from = (pages: Feed[], delay = 0) => async ({ after }: Variables) => {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      return structuredClone(pages[after === null ? 0 : Number(after) + 1]);
+    };
+    const articles = (page: Page) =>
+      page.locator('article:visible').evaluateAll((all) => all.map((post) => post.textContent));
+    const afters = (site: Site) => site.dataRequests.map((_, index) => site.asked(index).after);
+    /** Waits until no request was sent for a while. */
+    async function settle(site: Site, time = 500) {
+      let before = -1;
+      while (before !== site.dataRequests.length) {
+        before = site.dataRequests.length;
+        await site.page.waitForTimeout(time);
+      }
+      return before;
+    }
+    /** Scrolls down like a user, until nothing new came for a while. */
+    async function scrollToEnd(page: Page) {
+      for (let idle = 0; idle < 15; idle++) {
+        const before = await page.evaluate(() => scrollY);
+        await page.evaluate(() => scrollBy(0, 400));
+        await page.waitForTimeout(80);
+        if ((await page.evaluate(() => scrollY)) > before) idle = 0;
+      }
+    }
+    /** Asks for the next posts as the page does, whatever it waits for. */
+    const more = (page: Page) => page.evaluate('loading = false; load(position)');
+    /** Sends a request for more posts by hand, and writes down all that happens to it. */
+    const ask = (page: Page, after: string | null, reuse = false) =>
+      page.evaluate(
+        ([after, reuse]) => {
+          const all = window as any;
+          const request: XMLHttpRequest = reuse ? all.asked : new XMLHttpRequest();
+          all.asked = request;
+          all.events = [];
+          request.open('POST', '/graphql/query');
+          if (!reuse) {
+            for (const name of ['readystatechange', 'load', 'error', 'abort', 'loadend']) {
+              request.addEventListener(name, () => all.events.push(name));
+            }
+          }
+          const variables = { after, variant: 'home', data: { pagination_source: 'feed_recs' } };
+          request.send(new URLSearchParams({ variables: JSON.stringify(variables) }).toString());
+        },
+        [after, reuse] as const,
+      );
+    const events = (page: Page) => page.evaluate<string[]>('events');
+
+    const EVERYTHING = { ...NO_REELS_AT_ALL, followingOnly: true };
+    for (const [name, settings, blocked] of [
+      ['Block Reels', BLOCK_REELS, 'rrar'],
+      ['Only people I follow', FOLLOWING_ONLY, 'ssss'],
+      ['all filters', EVERYTHING, 'rsra'],
+    ] as const) {
+      test(`are there when the user gets to them, with ${name}`, async ({ site, page }) => {
+        test.slow();
+        // Two pages without anything to see, and then one with a post.
+        const pages = book('ff', ...Array.from({ length: 60 }, (_, index) => blocked + (index % 2 ? 'f' : '')));
+        site.replies = [
+          async ({ after, variant }) => {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            // Followed posts have positions of their own.
+            return pages[variant === 'following' && after === null ? 1 : Number(after) + 1];
+          },
+        ];
+        await site.open('/', settings, homepage(pages[0]));
+        await page.evaluate(() => {
+          const all = window as any;
+          all.texts = [];
+          const check = () => {
+            all.texts.push(getComputedStyle(document.querySelector('main')!, '::after').content);
+            requestAnimationFrame(check);
+          };
+          check();
+        });
+        // The first request is the page's own, so only the posts after that are ahead.
+        await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+        await expect(friend(page)).not.toHaveCount(2, { timeout: 15_000 });
+        await page.waitForTimeout(3000);
+        const missing: number[] = [];
+        for (let index = 2; index < 12; index++) {
+          const isThere = await page.evaluate((at) => {
+            const posts = [...document.querySelectorAll('article')].filter((post) => post.textContent!.startsWith('f'));
+            posts[at]?.scrollIntoView();
+            return !!posts[at];
+          }, index);
+          if (!isThere) missing.push(index);
+          await page.waitForTimeout(900);
+        }
+        expect(missing).toEqual([]);
+        expect((await page.evaluate<string[]>('texts')).filter((text) => text.includes('Looking'))).toEqual([]);
+        await expect(page.locator('article:visible').filter({ hasNotText: /^f/ })).toHaveCount(0);
+      });
+    }
+
+    test('are asked for like the page does, except for the position', async ({ site, page }) => {
+      const pages = book('ff', 'rf', 'rr', 'f', 'r', 'f', 'f');
+      site.replies = [from(pages)];
+      // The page itself must not ask first.
+      await site.open('/', BLOCK_REELS, homepage(pages[0], { extra: '<script>var loading = true;</script>' }));
+      await page.evaluate(() => {
+        const request = new XMLHttpRequest();
+        request.open('POST', '/graphql/query');
+        request.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+        request.setRequestHeader('X-CSRFToken', 'a token');
+        request.setRequestHeader('X-FB-Friendly-Name', 'Feed');
+        const variables = { after: '0', first: 12, variant: 'home', data: { pagination_source: 'feed_recs', seen: ['é&='] } };
+        request.send(new URLSearchParams({ doc_id: '12', variables: JSON.stringify(variables), last: 'a b+c' }).toString());
+      });
+      await expect.poll(() => afters(site)).toEqual(['0', '1', '2', '3', '4', '5']);
+      const [own, ...ahead] = site.dataRequests.map((body, index) => {
+        const params = Object.fromEntries(new URLSearchParams(body));
+        const { after, ...variables } = JSON.parse(params.variables);
+        const { 'content-length': _, ...headers } = site.dataHeaders[index];
+        return { keys: Object.keys(params), params: { ...params, variables }, headers };
+      });
+      expect(own.params).toEqual({
+        doc_id: '12',
+        variables: { first: 12, variant: 'home', data: { pagination_source: 'feed_recs', seen: ['é&='] } },
+        last: 'a b+c',
+      });
+      expect(own.headers).toMatchObject({ method: 'POST', 'x-csrftoken': 'a token', 'x-fb-friendly-name': 'Feed' });
+      for (const other of ahead) expect(other).toEqual(own);
+    });
+
+    test('are all from followed accounts, from the top and without repeats', async ({ site, page }) => {
+      const home = feed('ffs');
+      const following = book('f', 'sf', 'f', 'f');
+      // The Following posts start with those that the homepage already had.
+      feedOf(following[0]).edges.unshift(...feedOf(home).edges.slice(0, 2));
+      site.replies = [from(following)];
+      await site.open('/', FOLLOWING_ONLY, homepage(home, { height: '0' }));
+      await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+      await expect.poll(() => afters(site)).toEqual([null, '0', '1', '2']);
+      for (const index of [0, 1, 2, 3]) {
+        expect(site.asked(index)).toMatchObject({ variant: 'following', data: { pagination_source: 'following' } });
+      }
+      await scrollToEnd(page);
+      const expected = [...codesOf(home), ...following.flatMap((data) => codesOf(data))];
+      expect(await articles(page)).toEqual([...new Set(expected)]);
+      expect(afters(site)).toEqual([null, '0', '1', '2']);
+      await expect(page.locator('#spinner')).toBeHidden();
+    });
+
+    for (const delay of [0, 120]) {
+      test(`keep their order, and none is missing or there twice, after ${delay} ms`, async ({ site, page }) => {
+        const pages = book('ff', 'rfr', 'rr', 'frf', 'r', 'r', 'rff', 'f', 'rrr', 'fafr', 'r', 'f', 'r');
+        site.replies = [from(pages, delay)];
+        await site.open('/', BLOCK_REELS, homepage(pages[0]));
+        await scrollToEnd(page);
+        await expect(page.locator('#spinner')).toBeHidden();
+        expect(await articles(page)).toEqual(pages.flatMap((data) => codesOf(data)));
+        expect(afters(site)).toEqual(pages.slice(1).map((_, index) => `${index}`));
+      });
+    }
+
+    for (const [drawing, delay] of [[400, 50], [400, 350], [100, 5]]) {
+      test(`go on when the page draws them after ${drawing} ms, and replies take ${delay} ms`, async ({ site, page }) => {
+        test.slow();
+        const pages = book('ff', ...Array(12).fill('f'), 'rf', 'r', 'f');
+        site.replies = [from(pages, delay)];
+        // It has one observer that only notices when the spinner comes into view.
+        await site.open('/', BLOCK_REELS, homepage(pages[0]));
+        // Like React, draw the posts some time after reading them, and only then ask again.
+        await page.evaluate((drawing) => {
+          const all = window as any;
+          const { show } = all;
+          all.show = (text: string) => {
+            const data = JSON.parse(text);
+            all.loading = true;
+            setTimeout(() => {
+              show(JSON.stringify(data).replace('{', '{ '));
+              all.loading = false;
+            }, drawing);
+          };
+        }, drawing);
+        const toEnd = () => page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+        // Someone who waits at the end sees each next one without moving away from the spinner.
+        for (let time = 0; time < 40 && !(await page.locator('#spinner').isHidden()); time++) {
+          await toEnd();
+          await page.waitForTimeout(400);
+        }
+        expect(await articles(page)).toEqual(pages.flatMap((data) => codesOf(data)));
+      });
+    }
+
+    test('start when three posts fill the screen, without a touch', async ({ site, page }) => {
+      site.replies = [always('rrf')];
+      await site.open('/', BLOCK_REELS, homepage('fff', { postHeight: 600, height: '0' }));
+      await expect.poll(() => friend(page).count(), { timeout: 10_000 }).toBeGreaterThan(3);
+      await expect.poll(() => page.evaluate('scrollY')).toBe(0);
+      // Those that are ready and those that the page has already, and then no more.
+      const requests = await settle(site, 3000);
+      expect(requests).toBeLessThanOrEqual(20);
+      await page.waitForTimeout(3000);
+      expect(site.dataRequests).toHaveLength(requests);
+    });
+
+    test('do not end the new feed when the old one had only blocked posts', async ({ site, page }) => {
+      const [refresh, old] = [slowReply(), slowReply()];
+      const top = feed('ff');
+      const start = feedOf(top).page_info.end_cursor;
+      let isNew = false;
+      site.replies = [
+        ({ after }) => {
+          if (after === null) return refresh.reply;
+          if (after === start) return feed('rf');
+          if (isNew) return never();
+          return site.dataRequests.length > 6 ? old.reply : feed('r');
+        },
+      ];
+      await site.open('/', BLOCK_REELS, homepage('ff'));
+      await ask(page, 'the first position');
+      await expect.poll(() => site.dataRequests.length).toBe(7);
+      await load(site, 'null');
+      isNew = true;
+      refresh.answer(top);
+      await expect(friend(page)).toHaveText(codesOf(top));
+      await expect.poll(() => afters(site)).toContain(start);
+      old.answer(feed('r'));
+      // The old request gets an answer without anything to see, and nothing more is asked for it.
+      await expect.poll(() => events(page)).toContain('load');
+      const reply = await page.evaluate<Feed>('JSON.parse(asked.responseText)');
+      expect(feedOf(reply).edges).toEqual([]);
+      await page.waitForTimeout(1500);
+      expect(site.dataRequests.length).toBeLessThanOrEqual(10);
+      const texts = await page
+        .locator('article,main')
+        .evaluateAll((all) => all.map((element) => getComputedStyle(element, '::after').content));
+      expect(texts.join()).not.toContain('No more posts');
+      await more(page);
+      await expect(friend(page)).toHaveCount(3);
+    });
+
+    for (const [name, reply, status, text] of [
+      ['a failure', 'fail', 0, ''],
+      ['too many requests', new Raw('{"message":"wait"}', 429, { 'Retry-After': '7' }), 429, '{"message":"wait"}'],
+      ['a reply without posts', new Raw('for (;;);{"error":1}'), 200, 'for (;;);{"error":1}'],
+    ] as const) {
+      test(`leave ${name} to the page, and go on when it asks again`, async ({ site, page }) => {
+        const pages = book('ff', 'r', 'f', 'r', 'f');
+        let bad = 0;
+        site.replies = [
+          (asked) => {
+            // Once while the page waits, and once when it does not.
+            if ((asked.after === '1' && !bad) || (asked.after === '3' && bad === 1)) {
+              bad++;
+              return reply;
+            }
+            return from(pages)(asked);
+          },
+        ];
+        await site.open('/', BLOCK_REELS, homepage(pages[0]));
+        await ask(page, '0');
+        await expect.poll(() => events(page)).toContain('loadend');
+        expect(await events(page)).toEqual(['readystatechange', status ? 'load' : 'error', 'loadend']);
+        expect(await page.evaluate('[asked.readyState, asked.status, asked.responseText, asked.response]')).toEqual([
+          4, status, text, text,
+        ]);
+        expect(await page.evaluate('asked.getResponseHeader("retry-after")')).toBe(status === 429 ? '7' : null);
+        await page.waitForTimeout(400);
+        expect(afters(site)).toEqual(['0', '1']);
+
+        await more(page);
+        await expect(friend(page)).toHaveCount(3);
+        await expect.poll(() => afters(site)).toEqual(['0', '1', '1', '2', '3']);
+        await page.waitForTimeout(400);
+        // It does not try again by itself.
+        expect(afters(site)).toEqual(['0', '1', '1', '2', '3']);
+        await more(page);
+        await expect(friend(page)).toHaveCount(4);
+        expect(await articles(page)).toEqual(pages.flatMap((data) => codesOf(data)));
+      });
+    }
+
+    test('wait for the next request when the page gives up one', async ({ site, page }) => {
+      const pages = book('ff', 'r', 'f', 'r');
+      const next = slowReply();
+      site.replies = [(asked) => (asked.after === '0' ? next.reply : from(pages)(asked))];
+      await site.open('/', BLOCK_REELS, homepage(pages[0]));
+      await ask(page, '0');
+      await expect.poll(() => afters(site)).toEqual(['0']);
+      await page.evaluate('asked.abort()');
+      expect(await events(page)).toEqual(['readystatechange', 'abort', 'loadend']);
+      expect(await page.evaluate('asked.status')).toBe(0);
+      next.answer(pages[1]);
+      await expect.poll(() => afters(site)).toEqual(['0', '1', '2']);
+      expect(await events(page)).toHaveLength(3);
+      await more(page);
+      await expect(friend(page)).toHaveCount(3);
+      expect(afters(site)).toEqual(['0', '1', '2']);
+    });
+
+    test('do not get in the way when the page uses a request again', async ({ site, page }) => {
+      const pages = book('ff', 'f', 'rf', 'f');
+      const next = slowReply();
+      site.replies = [
+        (asked) => (!asked.data ? { other: true } : asked.after === '1' ? next.reply : from(pages)(asked)),
+      ];
+      await site.open('/', BLOCK_REELS, homepage(pages[0]));
+      const reuse = () =>
+        page.evaluate(
+          () =>
+            new Promise((resolve) => {
+              const request: XMLHttpRequest = (window as any).asked;
+              request.open('POST', '/other');
+              const state = [request.readyState, request.status, request.responseText];
+              request.onload = () => {
+                request.onload = null;
+                resolve([...state, request.status, request.responseText, request.responseURL]);
+              };
+              request.send('other');
+            }),
+        );
+      const expected = [1, 0, '', 200, '{"other":true}', `${ORIGIN}/other`];
+      // After an answer from the script, and while it still waits for one.
+      await ask(page, '0');
+      await expect.poll(() => events(page)).toContain('load');
+      expect(await reuse()).toEqual(expected);
+      await ask(page, '1', true);
+      expect(await reuse()).toEqual(expected);
+      const before = (await events(page)).length;
+      next.answer(pages[2]);
+      await page.waitForTimeout(300);
+      expect(await events(page)).toHaveLength(before);
+    });
+
+    for (const [name, settings] of [
+      ['Block Reels', BLOCK_REELS],
+      ['Only people I follow', FOLLOWING_ONLY],
+    ] as const) {
+      test(`are dropped by a refresh with ${name}`, async ({ site, page }) => {
+        const [old, late, refresh] = [feed('fff'), slowReply(), slowReply()];
+        const [top, next] = [feed('ff'), feed('ff')];
+        let isNew = false;
+        site.replies = [
+          ({ after, variant }) => {
+            const { page_info } = feedOf(top);
+            if (after === null && variant === 'home') return refresh.reply;
+            if (isNew) return after === (settings.followingOnly ? null : page_info.end_cursor) ? next : never();
+            return after === feedOf(old).page_info.end_cursor ? late.reply : old;
+          },
+        ];
+        await site.open('/', settings, homepage('ff'));
+        await ask(page, 'the first position');
+        await expect.poll(() => events(page)).toContain('load');
+        await expect.poll(() => site.dataRequests.length).toBe(2);
+        await load(site, 'null');
+        isNew = true;
+        refresh.answer(top);
+        await expect(friend(page)).toHaveText(codesOf(top));
+        // The new ones load without a request of the page, and a late old reply changes nothing.
+        await expect.poll(() => site.dataRequests.length).toBeGreaterThanOrEqual(4);
+        const position = settings.followingOnly ? null : feedOf(top).page_info.end_cursor;
+        expect(site.asked(3).after).toBe(position);
+        late.answer(feed('ffff'));
+        await page.waitForTimeout(300);
+        await more(page);
+        await expect(friend(page)).toHaveText([...codesOf(top), ...codesOf(next)]);
+      });
+    }
+
+    test('are no more than needed while the user does not scroll', async ({ site, page }) => {
+      site.replies = [always('rf')];
+      await site.open('/', BLOCK_REELS, homepage('ff'));
+      // The page does not ask again.
+      await page.evaluate('loading = true');
+      await ask(page, 'the first position');
+      const requests = await settle(site);
+      // One for the page, and eight posts that are ready.
+      expect(requests).toBe(9);
+      await page.waitForTimeout(3000);
+      expect(site.dataRequests).toHaveLength(requests);
+    });
+
+    test('stop after ten blocked pages in a row', async ({ site, page }) => {
+      site.replies = [always('rr')];
+      await site.open('/', BLOCK_REELS, homepage('ff'));
+      await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+      await expect(page.locator('#spinner')).toBeHidden();
+      await page.waitForTimeout(3000);
+      expect(site.dataRequests).toHaveLength(10);
+      const text = await friend(page).last().evaluate((post) => getComputedStyle(post, '::after').content);
+      expect(text).toContain('No more posts to show');
+    });
+
+    test('come more slowly after thirty requests in a minute', async ({ site, page }) => {
+      await page.clock.install();
+      site.replies = [always('f')];
+      await site.open('/', BLOCK_REELS, homepage('ff'));
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+      const use = async () => {
+        await more(page);
+        await page.clock.runFor(10);
+        await page.waitForTimeout(40);
+      };
+      for (let time = 0; time < 60; time++) await use();
+      expect(site.dataRequests).toHaveLength(30);
+      for (const count of [31, 32]) {
+        await page.clock.runFor(1500);
+        await use();
+        expect(site.dataRequests.length).toBeLessThanOrEqual(count);
+        await page.clock.runFor(600);
+        await page.waitForTimeout(100);
+        await use();
+        expect(site.dataRequests).toHaveLength(count);
+      }
+      await page.clock.fastForward(61_000);
+      for (let time = 0; time < 10; time++) await use();
+      expect(site.dataRequests.length).toBeGreaterThan(38);
+    });
+
+    for (const [name, leave, back] of [
+      ['on another page', `history.pushState(null, '', '/someone/')`, `history.pushState(null, '', '/')`],
+      [
+        'while the app is hidden',
+        `Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+         document.dispatchEvent(new Event('visibilitychange'))`,
+        `delete document.hidden; document.dispatchEvent(new Event('visibilitychange'))`,
+      ],
+    ]) {
+      test(`stop ${name}, and go on after that`, async ({ site, page }) => {
+        const next = slowReply();
+        site.replies = [feed('f'), next.reply, always('f')];
+        await site.open('/', BLOCK_REELS, homepage('ff'));
+        await ask(page, 'the first position');
+        await expect.poll(() => site.dataRequests.length).toBe(2);
+        await page.evaluate(leave);
+        next.answer(feed('f'));
+        await page.waitForTimeout(1000);
+        expect(site.dataRequests).toHaveLength(2);
+        await page.evaluate(back);
+        await expect.poll(() => site.dataRequests.length).toBe(9);
+      });
+    }
+
+    for (const [name, end] of [['', '\n'], [', which ends like on Windows', '\r\n']]) {
+      test(`can have the next position on a line of its own${name}`, async ({ site, page }) => {
+        const pages = book('ff', 'rf', 'r', 'fr', 'f');
+        const waiting = slowReply();
+        const lines = (data: Feed) => {
+          const { edges, page_info } = feedOf(data);
+          const posts = { data: { xdt_api__v1__feed__timeline__connection: { edges } }, extensions: {} };
+          const path = ['xdt_api__v1__feed__timeline__connection'];
+          return new Raw(`${JSON.stringify(posts)}${end}${JSON.stringify({ label: 'info', path, data: { page_info } })}${end}`);
+        };
+        site.replies = [
+          async ({ after }) => {
+            if (after === '1') await waiting.reply;
+            return lines(pages[Number(after) + 1]);
+          },
+        ];
+        await site.open('/', BLOCK_REELS, homepage(pages[0]));
+        await page.evaluate((end) => {
+          const all = window as any;
+          const { show } = all;
+          all.show = (text: string) => {
+            const [first, ...others] = text.split(end).filter(Boolean).map((line) => JSON.parse(line));
+            const feed = first.data.xdt_api__v1__feed__timeline__connection;
+            feed.page_info ??= others.find((line) => line.data.page_info).data.page_info;
+            show(JSON.stringify({ xdt_api__v1__feed__timeline__connection: feed }).replace('{', '{ '));
+          };
+        }, end);
+        await more(page);
+        await expect(friend(page)).toHaveCount(3);
+        expect(await page.evaluate('position')).toBe('1');
+        await more(page);
+        waiting.answer({});
+        // Two replies in one.
+        await expect(friend(page)).toHaveCount(4);
+        expect(await page.evaluate('position')).toBe('3');
+        await more(page);
+        await expect(page.locator('#spinner')).toBeHidden();
+        expect(await articles(page)).toEqual(pages.flatMap((data) => codesOf(data)));
+      });
+    }
+
+    for (const [name, wrap] of [
+      ['the spinner', false],
+      ['the box around the spinner', true],
+    ] as const) {
+      test(`move ${name} for a moment, without a trace or taking taps`, async ({ site, page }) => {
+        const waiting = slowReply();
+        site.replies = [feed('f'), waiting.reply, always('f')];
+        await site.open('/', BLOCK_REELS, homepage('fff', { height: '0' }));
+        await page.evaluate((wrap) => {
+          const all = window as any;
+          // The page never asks, so this goes on as long as it can.
+          all.loading = true;
+          let end = all.spinner;
+          end.style.setProperty('opacity', '0.9', 'important');
+          if (wrap) {
+            end = document.createElement('div');
+            end.style.cssText = 'top: 0px; color: red';
+            all.spinner.replaceWith(end);
+            end.append(all.spinner);
+          }
+          all.end = end;
+          all.taps = [];
+          for (const post of document.querySelectorAll('article')) {
+            // Like a button of a post, but not a link or text.
+            const button = document.createElement('div');
+            button.style.cssText = 'height: 44px; width: 100%; cursor: pointer';
+            button.addEventListener('click', () => all.taps.push(post.textContent));
+            post.append(button);
+          }
+        }, wrap);
+        await ask(page, 'the first position');
+        await expect.poll(() => site.dataRequests.length).toBe(2);
+        await page.evaluate(() => {
+          const all = window as any;
+          const places = () => [
+            document.documentElement.scrollHeight,
+            ...[...document.querySelectorAll('article,article div')].map(
+              (element) => element.getBoundingClientRect().top + scrollY,
+            ),
+          ];
+          const style = all.end.style.cssText;
+          const mark = document.querySelector('main')!.outerHTML;
+          const before = places().join();
+          all.moves = 0;
+          all.wrong = [];
+          all.isRestored = () => all.end.style.cssText === style && document.querySelector('main')!.outerHTML === mark;
+          new MutationObserver(() => {
+            if (all.end.style.cssText === style) return;
+            all.moves++;
+            if (getComputedStyle(all.end).opacity !== '0') all.wrong.push('can be seen');
+            if (getComputedStyle(all.end).pointerEvents !== 'none') all.wrong.push('takes taps');
+            if (places().join() !== before) all.wrong.push('moves something');
+          }).observe(all.end, { attributes: true });
+        });
+        const button = page.locator('article div').last();
+        await button.scrollIntoViewIfNeeded();
+        waiting.answer(feed('f'));
+        await expect.poll(() => page.evaluate('moves')).toBeGreaterThan(0);
+        for (let time = 1; time <= 12; time++) {
+          await button.tap({ force: true });
+          expect(await page.evaluate('taps.length')).toBe(time);
+          await page.waitForTimeout(60);
+        }
+        await page.waitForTimeout(3000);
+        const moves = await page.evaluate('moves');
+        expect(moves).toBeLessThanOrEqual(5);
+        await page.waitForTimeout(1500);
+        expect(await page.evaluate('moves')).toBe(moves);
+        expect(await page.evaluate('wrong')).toEqual([]);
+        expect(await page.evaluate('isRestored()')).toBe(true);
+      });
+    }
   });
 });
 
@@ -1962,4 +2622,70 @@ test.describe('homepage posts without feed data', () => {
   test('are not expected on a homepage that shows no posts, such as the login page', async ({ site }) => {
     expect(await messagesAfterAWhile(site, '/', BLOCK_REELS, '<form><input /></form>')).toEqual([]);
   });
+});
+
+test.describe('a list that draws only the posts near the screen', () => {
+  // Like Instagram's: it starts from the first post that is not far above the screen, draws a few from
+  // there on, and leaves empty space for the others.
+  const LIST = `<main><div id="list" style="display: flex; flex-direction: column"></div></main><script>
+    var posts = [], heights = {}, first = 0, list = document.querySelector('#list');
+    function draw() {
+      var space = function (from, to) {
+        var sum = 0;
+        for (var i = from; i < to; i++) sum += heights[i] || 800;
+        return sum + 'px';
+      };
+      var last = Math.min(first + 7, posts.length);
+      list.innerHTML = posts.slice(first, last).join('');
+      list.style.paddingTop = space(0, first);
+      list.style.paddingBottom = space(last, posts.length);
+      Array.from(list.children).forEach(function (post, i) { heights[first + i] = post.offsetHeight; });
+    }
+    function move() {
+      var near = Array.from(list.children).findIndex(function (post) {
+        return post.getBoundingClientRect().bottom > -500;
+      });
+      if (near > 0) first += near;
+      else if (near === 0 && first > 0 && list.children[0].getBoundingClientRect().top > -500) first--;
+      else return;
+      draw();
+    }
+    function add(text) {
+      JSON.parse(text).xdt_api__v1__feed__timeline__connection.edges.forEach(function (edge) {
+        var media = edge.node.ad ? edge.node.ad.items[0] : edge.node.media;
+        posts.push('<article><a href="/x/' + (media.product_type === 'clips' ? 'reel/' : 'p/') + media.code +
+          '/">' + media.code + '</a><div style="height: 600px"></div></article>');
+      });
+      draw();
+    }
+    addEventListener('scroll', move);
+  </script>`;
+  const item = (code: string, { reel = false, ad = false } = {}) => {
+    const user = { pk: `u-${code}`, friendship_status: { following: true } };
+    const media = { id: code, code, product_type: reel ? 'clips' : 'feed', user };
+    return { node: ad ? { ad: { items: [media] } } : { media } };
+  };
+
+  for (const [name, settings, hidden] of [
+    ['a blocked post is kept', BLOCK_REELS, item('hidden', { reel: true })],
+    ['an ad with a Reel is hidden', BLOCK_REELS, item('hidden', { reel: true, ad: true })],
+  ] as const) {
+    test(`goes on drawing posts when ${name}`, async ({ site, page }) => {
+      await site.open('/', settings, LIST);
+      const add = (edges: object[]) =>
+        page.evaluate(
+          (text) => (window as any).add(text),
+          JSON.stringify({ xdt_api__v1__feed__timeline__connection: { edges } }),
+        );
+      await add([hidden]);
+      await add(Array.from({ length: 20 }, (_, index) => item(`f${index}`)));
+      await expect(page.locator('article').first()).toBeHidden();
+      expect(await page.locator('article').first().evaluate((post) => (post as HTMLElement).offsetHeight)).toBeLessThan(2);
+      for (let step = 0; step < 30; step++) {
+        await page.evaluate(() => scrollBy(0, 450));
+        await page.waitForTimeout(30);
+      }
+      await expect(page.getByText('f19', { exact: true })).toBeInViewport();
+    });
+  }
 });

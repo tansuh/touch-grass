@@ -125,14 +125,14 @@ test('applies changed filters once, behind the filters or when the user comes ba
   await open(page);
   const reloads = () => page.evaluate(() => app.reloads);
   const focus = (focused: boolean) => page.evaluate((value) => app.setFocused(value), focused);
-  const set = async (key: 'blockVerified' | 'followingOnly', value: boolean) => {
+  const set = async (key: 'allowReelsFromFriends' | 'followingOnly', value: boolean) => {
     await page.evaluate(([name, on]) => setFilter(name, on), [key, value] as const);
     await page.clock.runFor(300);
   };
   await focus(false);
-  await set('blockVerified', true);
+  await set('allowReelsFromFriends', false);
   await set('followingOnly', true);
-  await set('blockVerified', false);
+  await set('allowReelsFromFriends', true);
   await page.clock.runFor(500);
   expect(await reloads()).toBe(0);
   await page.clock.runFor(300);
@@ -143,15 +143,15 @@ test('applies changed filters once, behind the filters or when the user comes ba
 
   // Switched back in time.
   await focus(false);
-  await set('blockVerified', true);
-  await set('blockVerified', false);
+  await set('allowReelsFromFriends', false);
+  await set('allowReelsFromFriends', true);
   await page.clock.runFor(2000);
   await focus(true);
   await page.clock.runFor(100);
   expect(await reloads()).toBe(1);
 
   await focus(false);
-  await set('blockVerified', true);
+  await set('allowReelsFromFriends', false);
   await focus(true);
   await page.clock.runFor(16);
   expect(await reloads()).toBe(2);
@@ -239,7 +239,7 @@ test('hides the old page before it applies changed filters, and shows it again a
   await page.evaluate(() => app.webView.onContentProcessDidTerminate({}));
   expect(await run(page)).toEqual(['reload']);
 
-  await page.evaluate(() => setFilter('blockVerified', true));
+  await page.evaluate(() => setFilter('followingOnly', true));
   await expect.poll(() => page.evaluate(() => app.reloads)).toBe(2);
   expect(await run(page)).toEqual(['script', 'reload']);
   expect(await opacity()).toBe('0');

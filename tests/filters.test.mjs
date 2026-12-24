@@ -13,7 +13,6 @@ const ALL_ON = {
   blockReels: true,
   allowReelsFromFriends: true,
   followingOnly: false,
-  blockVerified: false,
 };
 
 /** A minimal stand-in for the page. `load` is a full page load, `push` is in-page navigation. */
@@ -383,38 +382,22 @@ test('blocking Reels alone removes only Reels from the feed', () => {
   assert.deepEqual(feed(ALL_ON, edges), { ids: 'a b ad reel-ad', more: true });
 });
 
-const VERIFIED = { ...ALL_ON, blockReels: false, blockVerified: true };
-const by = (id, is_verified, extra = {}) => ({
+const by = (id, isReel) => ({
   node: {
     media: {
       id,
       code: `code-${id}`,
-      user: { pk: `u-${id}`, is_verified, friendship_status: { following: true } },
-      ...extra,
+      product_type: isReel ? 'clips' : 'feed',
+      user: { pk: `u-${id}`, friendship_status: { following: true } },
     },
   },
 });
 
-test('blocking verified accounts removes their posts and ads, followed or suggested', () => {
-  const edges = [
-    by('friend', false),
-    by('celebrity', true),
-    { node: { explore_story: by('suggested-celebrity', true).node } },
-    { node: { explore_story: by('suggested', false).node } },
-    AD,
-    adWith('ad-1', { items: [by('x', true).node.media] }),
-    adWith('ad-2', by('x', true).node),
-    adWith('ad-3', { items: [by('x', false).node.media] }),
-  ];
-  assert.deepEqual(feed(VERIFIED, edges), { ids: 'friend suggested ad ad-3', more: true });
-  assert.equal(feed({ ...VERIFIED, blockVerified: false }, edges).ids.split(' ').length, 8);
-});
-
-test('ads without an account that the filters can read stay, without a notice', () => {
-  const b = browser(VERIFIED);
+test('ads without a post that the filters can read stay, without a notice', () => {
+  const b = browser(ALL_ON);
   b.load('/');
   const ads = [
-    adWith('comment', { items: [{ comments: [{ user: { pk: '7', is_verified: true } }] }] }),
+    adWith('comment', { items: [{ comments: [{ user: { pk: '7' } }] }] }),
     adWith('null', { items: null }),
     adWith('empty', { items: [] }),
     adWith('nothing', { items: [null] }),
@@ -423,24 +406,8 @@ test('ads without an account that the filters can read stay, without a notice', 
   assert.deepEqual(b.messages(), []);
 });
 
-test('blocking verified accounts keeps your own posts', () => {
-  const own = { node: { media: { id: 'own', user: { pk: '42', is_verified: true } } } };
-  assert.deepEqual(feed(VERIFIED, [own]), { ids: 'own', more: true });
-});
-
-test('blocking verified accounts works together with the other filters', () => {
-  const edges = [
-    by('friend', false),
-    by('celebrity', true),
-    by('reel', false, { product_type: 'clips' }),
-    { node: { explore_story: by('suggested', false).node } },
-  ];
-  const all = { blockReels: true, allowReelsFromFriends: true, followingOnly: true, blockVerified: true };
-  assert.deepEqual(feed(all, edges), { ids: 'friend', more: true });
-});
-
 test('a first page with only blocked posts keeps one, or Instagram replaces the homepage', () => {
-  const b = browser(VERIFIED);
+  const b = browser(ALL_ON);
   b.load('/');
   assert.deepEqual(receive(b, [by('a', true), by('b', true)]), { ids: 'a', more: true });
   assert.match(b.css(), /article:has\(a\[href\*="\/code-a\/"\]\)/);
@@ -450,44 +417,50 @@ test('a first page with only blocked posts keeps one, or Instagram replaces the 
 });
 
 test('refreshing the homepage keeps a post again, without changing requests', () => {
-  for (const settings of [ALL_ON, VERIFIED]) {
-    const b = browser(settings);
-    b.load('/');
-    const blocked = (id) => receive(b, [by(id, true, { product_type: 'clips' })]).ids;
-    assert.equal(blocked('a'), 'a');
-    // Writing the request again would change its %20 to a plus sign.
-    const body = (after) =>
-      `name=a%20b&variables=${encodeURIComponent(JSON.stringify(homeRequest(after)))}`;
-    assert.equal(b.send(body('x')), body('x'));
-    assert.equal(blocked('b'), '');
-    assert.equal(b.send(body(null)), body(null));
-    assert.equal(blocked('c'), 'c');
+  const b = browser(ALL_ON);
+  b.load('/');
+  const blocked = (id) => receive(b, [by(id, true)]).ids;
+  assert.equal(blocked('a'), 'a');
+  // Writing the request again would change its %20 to a plus sign.
+  const body = (after) =>
+    `name=a%20b&variables=${encodeURIComponent(JSON.stringify(homeRequest(after)))}`;
+  assert.equal(b.send(body('x')), body('x'));
+  assert.equal(blocked('b'), '');
+  assert.equal(b.send(body(null)), body(null));
+  assert.equal(blocked('c'), 'c');
 
-    const unreadable = 'variables=broken&x=pagination_source';
-    assert.equal(b.send(unreadable), unreadable);
-    assert.deepEqual(b.messages(), []);
-  }
+  const unreadable = 'variables=broken&x=pagination_source';
+  assert.equal(b.send(unreadable), unreadable);
+  assert.deepEqual(b.messages(), []);
 });
 
 test('later pages with only blocked posts are removed completely', () => {
-  const b = browser(VERIFIED);
+  const b = browser(ALL_ON);
   b.load('/');
   assert.deepEqual(receive(b, [by('friend', false), CAUGHT_UP]), { ids: 'friend end', more: true });
   assert.deepEqual(receive(b, [by('a', true)]), { ids: '', more: true });
 });
 
-test('only blocked posts after the caught up message keeps one of them', () => {
-  const b = browser(VERIFIED);
-  b.load('/');
-  assert.deepEqual(receive(b, [CAUGHT_UP]), { ids: 'end', more: true });
-  assert.deepEqual(receive(b, [by('a', true), by('b', true)]), { ids: 'a', more: true });
-  assert.match(b.css(), /article:has\(a\[href\*="\/code-a\/"\]\)/);
-  assert.deepEqual(receive(b, [by('c', true)]), { ids: '', more: true });
+test('the caught up message is enough to keep the homepage, without a hidden post', () => {
+  for (const together of [true, false]) {
+    const b = browser(ALL_ON);
+    b.load('/');
+    const blocked = [by('a', true), by('b', true)];
+    if (together) {
+      assert.deepEqual(receive(b, [CAUGHT_UP, ...blocked]), { ids: 'end', more: true });
+    } else {
+      assert.deepEqual(receive(b, [CAUGHT_UP]), { ids: 'end', more: true });
+      assert.deepEqual(receive(b, blocked), { ids: '', more: true });
+    }
+    assert.doesNotMatch(b.css(), /code-/);
+    for (let page = 1; page <= 10; page++) receive(b, blocked);
+    assert.match(b.css(), /main::after\{content:"No posts to show/);
+  }
 });
 
 test('the feed ends after ten pages in a row with only blocked posts', () => {
   for (const seen of [true, false]) {
-    const b = browser(VERIFIED);
+    const b = browser(ALL_ON);
     b.load('/');
     const blocked = () => receive(b, [by('a', true)]).more;
     if (seen) {
@@ -542,19 +515,10 @@ test('ads that are Reels stay in the data, but are not something to see', () => 
 test('a post that the followed posts repeat is not hidden on the homepage', () => {
   const b = browser({ ...ALL_ON, followingOnly: true });
   b.load('/');
-  assert.equal(receive(b, [by('a', false, { product_type: 'feed' }), CAUGHT_UP]).ids, 'a end');
+  assert.equal(receive(b, [by('a', false), CAUGHT_UP]).ids, 'a end');
   b.request(homeRequest('home-position'));
-  assert.deepEqual(receive(b, [by('a', false, { product_type: 'feed' })]), { ids: '', more: true });
+  assert.deepEqual(receive(b, [by('a', false)]), { ids: '', more: true });
   assert.doesNotMatch(b.css(), /code-a/);
-});
-
-test('reports feed data without the verified mark', () => {
-  const b = browser(VERIFIED);
-  b.load('/');
-  receive(b, [by('a', false)]);
-  assert.deepEqual(b.messages(), []);
-  receive(b, [by('b', undefined)]);
-  assert.deepEqual(b.messages(), ['filter-problem:feed-shape']);
 });
 
 test('turning on Reels blocking leaves the Reels feed', () => {

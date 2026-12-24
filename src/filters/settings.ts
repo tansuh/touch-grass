@@ -8,8 +8,6 @@ export type FilterSettings = {
   allowReelsFromFriends: boolean;
   /** Only show content from accounts the user follows. */
   followingOnly: boolean;
-  /** Hide posts from accounts with a verified mark, also when the user follows them. */
-  blockVerified: boolean;
 };
 
 const STORAGE_KEY = 'filter-settings';
@@ -19,7 +17,6 @@ const DEFAULTS: FilterSettings = {
   blockReels: true,
   allowReelsFromFriends: true,
   followingOnly: false,
-  blockVerified: false,
 };
 
 function load(): FilterSettings {

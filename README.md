@@ -17,7 +17,6 @@ You can combine these and change them at any time with the **Filters** button.
 | **Block Reels** | Removes the Reels tab, and Reels from your feed |
 | **Allow reels from friends** | With Reels blocked, still opens a single reel sent to you in messages, but not the next one |
 | **Only people I follow** | Keeps your homepage and stories, but removes suggested posts, ads and Explore posts. Older posts from people you follow fill the feed instead |
-| **Block verified accounts** | Removes homepage posts and ads from accounts with a blue tick, even if you follow them. Anyone can pay for a tick, so this can hide friends, and it does not hide celebrities without one |
 
 ## Privacy
 
@@ -33,13 +32,18 @@ You can combine these and change them at any time with the **Filters** button.
 - With **Block Reels** on and **Allow reels from friends** off, tapping a reel in a chat may briefly
   show a blank page and reload the chat. With both on, the reel opens on a page of its own, which also
   takes a moment to load.
-- If your filters hide many posts in a row, the homepage says that it is looking for others. It stops
-  after a while and says "No posts to show", or "No more posts to show" below the posts you can see.
+- With a filter on, the homepage loads the next posts before you get to them. If your filters hide almost
+  everything, or your connection is slow, you can still catch up with it and see a spinner. It stops
+  after many hidden posts in a row and says "No posts to show", or "No more posts to show" below the posts you can see.
 - On Android, "Log in with Facebook" probably won't work, and you cannot pull down to refresh.
 - On Android, keep **Android System WebView** updated in the Play Store. On old versions the filters
   can start too late.
 
 ## Account risk
+
+With any filter on, Touch Grass asks Instagram for the next posts of your homepage by itself, before you
+scroll to them. It sends the same requests as Instagram's own page, but more of them, and slows down
+after 30 in a minute.
 
 With **Only people I follow** on, Touch Grass changes some of the requests that the page sends to
 Instagram, so that it asks for posts from people you follow instead of suggestions. Instagram may not
@@ -128,6 +132,7 @@ GitHub runs the same checks on every push to `main` and on pull requests.
 | `src/app` | Screens |
 | `src/filters` | Filter switches and saved settings |
 | `src/instagram/page-script.ts` | The script that filters Instagram's pages. Start here when a filter breaks. Restart Metro after changing it |
+| `src/instagram/feed-loader.ts` | Loads the homepage's next posts ahead, so that filters do not make you wait. Part of the page script |
 | `src/instagram/urls.ts` | Which links open in the app, in the browser or not at all |
 | `tests` | Tests for the filters and links |
 | `patches` | Changes to `react-native-webview` for Android: the filters start before Instagram's own scripts, and other websites stay out of the app when it is slow to answer. `npm install` applies them |
