@@ -8,6 +8,19 @@ import releaseSigning from '../plugins/with-release-signing.js';
 import { redirectSystemPath } from '../src/app/+native-intent.ts';
 import { buildFilterScript } from '../src/instagram/filter-script.ts';
 import { whereToOpen } from '../src/instagram/urls.ts';
+import {
+  addTime,
+  clearDayIgnores,
+  clearIgnores,
+  coverFor,
+  dayOf,
+  forToday,
+  formatTime,
+  ignore,
+  isOver,
+  readSettings,
+  readUsage,
+} from '../src/screen-time/limits.ts';
 
 const ALL_ON = {
   blockReels: true,
@@ -45,6 +58,9 @@ function browser(settings, session = new Map(), cookie = 'x=1; ds_user_id=42') {
         getItem: (key) => session.get(key) ?? null,
         setItem: (key, value) => session.set(key, value),
         removeItem: (key) => session.delete(key),
+      },
+      HTMLMediaElement: class {
+        play() {}
       },
       CSSStyleSheet: class {
         replaceSync(css) {
@@ -671,8 +687,8 @@ test('opens no other website in the app on Android when the app is slow to answe
 
 test('links to the app open the filters or nothing in particular', () => {
   for (const path of ['touchgrass://filters', 'touchgrass:///filters', 'touchgrass://filters?x=1']) {
-    assert.equal(redirectSystemPath({ path, initial: true }), '/filters', path);
-    assert.equal(redirectSystemPath({ path, initial: false }), '/filters', path);
+    assert.equal(redirectSystemPath({ path, initial: true }), '/settings/filters', path);
+    assert.equal(redirectSystemPath({ path, initial: false }), '/settings/filters', path);
   }
   for (const path of [
     'touchgrass:///',
@@ -739,4 +755,129 @@ test('signs Android release builds with the key of the user, and debug builds wi
   assert.throws(() => addReleaseSigning(template.replace('// Caution!', '//')), /with-release-signing/);
   // Two places to change are as unexpected as none.
   assert.throws(() => addReleaseSigning(template + template), /with-release-signing/);
+});
+
+const MINUTE = 60_000;
+const NOON = new Date(2026, 2, 3, 12).getTime();
+const limitsOf = (instagram, reels, allowIgnoreForDay = true) => ({ limits: { instagram, reels }, allowIgnoreForDay });
+/** Usage of today, in minutes. */
+const usedToday = (instagram, reels = 0, now = NOON) => {
+  const used = { instagram: instagram * MINUTE, reels: reels * MINUTE };
+  return { ...readUsage(null, now), used };
+};
+
+test('screen time without saved data, or with broken data, has no limits and no use', () => {
+  const settings = limitsOf(null, null);
+  const usage = {
+    day: dayOf(NOON),
+    used: { instagram: 0, reels: 0 },
+    ignoredUntil: { instagram: null, reels: null },
+    ignoredToday: { instagram: false, reels: false },
+  };
+  for (const text of [null, '', '{', 'null', '[]', '5', '"x"', '{"limits":5,"used":null}']) {
+    assert.deepEqual(readSettings(text), settings, String(text));
+    assert.deepEqual(readUsage(text, NOON), usage, String(text));
+  }
+  // One broken field does not lose the others.
+  const limits = { instagram: 30, reels: -5 };
+  assert.deepEqual(readSettings(JSON.stringify({ limits, allowIgnoreForDay: 'no' })), limitsOf(30, null));
+  assert.deepEqual(readSettings(JSON.stringify(limitsOf(5, 10, false))), limitsOf(5, 10, false));
+  const saved = {
+    day: dayOf(NOON),
+    used: { instagram: 7000, reels: 'x' },
+    ignoredUntil: { instagram: 'x', reels: NOON },
+    ignoredToday: { instagram: 1, reels: true },
+  };
+  assert.deepEqual(readUsage(JSON.stringify(saved), NOON), {
+    ...usage,
+    used: { instagram: 7000, reels: 0 },
+    ignoredUntil: { instagram: null, reels: NOON },
+    ignoredToday: { instagram: false, reels: true },
+  });
+});
+
+test('screen time and ignored limits start again at midnight on the phone, also when the clock changes', () => {
+  const { TZ } = process.env;
+  try {
+    // Days of 24, 23 and 25 hours, and places where the date in London is another one.
+    for (const [zone, year, month, date, hours] of [
+      ['Europe/London', 2026, 2, 3, 24],
+      ['Europe/London', 2026, 2, 29, 23],
+      ['Europe/London', 2026, 9, 25, 25],
+      ['Pacific/Auckland', 2026, 2, 3, 24],
+      ['America/Los_Angeles', 2026, 2, 3, 24],
+    ]) {
+      process.env.TZ = zone;
+      const start = new Date(year, month, date).getTime();
+      const midnight = new Date(year, month, date + 1).getTime();
+      assert.equal((midnight - start) / (60 * MINUTE), hours, zone);
+      const settings = limitsOf(5, 5);
+      let usage = usedToday(10, 10, start);
+      assert.equal(usage.day, `${year}-${String(month + 1).padStart(2, '0')}-${String(date).padStart(2, '0')}`);
+      usage = ignore(usage, 'instagram', 'today', start);
+      assert.equal(forToday(usage, midnight - 1), usage);
+      assert.equal(isOver('instagram', settings, usage, midnight - 1), false);
+      assert.equal(isOver('reels', settings, usage, midnight - 1), true);
+      assert.equal(isOver('reels', settings, usage, midnight), false);
+      assert.deepEqual(forToday(usage, midnight), readUsage(null, midnight));
+      assert.deepEqual(addTime(usage, ['instagram'], 1000, midnight).used, { instagram: 1000, reels: 0 });
+    }
+  } finally {
+    if (TZ === undefined) delete process.env.TZ;
+    else process.env.TZ = TZ;
+  }
+});
+
+test('adds time only to the limits that count, and never a jump', () => {
+  const usage = usedToday(1, 1);
+  const add = (counted, elapsed) => addTime(usage, counted, elapsed, NOON).used;
+  assert.deepEqual(add(['instagram', 'reels'], 1000), { instagram: 61_000, reels: 61_000 });
+  assert.deepEqual(add(['instagram'], 1000), { instagram: 61_000, reels: 60_000 });
+  assert.deepEqual(add([], 1000), usage.used);
+  assert.deepEqual(add(['instagram'], -1000), usage.used);
+  // The phone was asleep.
+  assert.deepEqual(add(['instagram'], 60 * MINUTE), { instagram: 65_000, reels: 60_000 });
+});
+
+test('a limit runs out at its time, and never without a limit', () => {
+  assert.equal(isOver('instagram', limitsOf(5, null), usedToday(4.99), NOON), false);
+  assert.equal(isOver('instagram', limitsOf(5, null), usedToday(5), NOON), true);
+  assert.equal(isOver('reels', limitsOf(5, null), usedToday(600, 600), NOON), false);
+
+  assert.equal(coverFor({ instagram: true, reels: true }, true), 'instagram');
+  assert.equal(coverFor({ instagram: true, reels: false }, false), 'instagram');
+  assert.equal(coverFor({ instagram: false, reels: true }, true), 'reels');
+  assert.equal(coverFor({ instagram: false, reels: true }, false), null);
+  assert.equal(coverFor({ instagram: false, reels: false }, true), null);
+});
+
+test('ignoring a limit for 5 minutes ends after 5 minutes, and is only for that limit', () => {
+  const settings = limitsOf(5, 5);
+  const usage = ignore(usedToday(10, 10), 'reels', 'five-minutes', NOON);
+  assert.equal(isOver('reels', settings, usage, NOON), false);
+  assert.equal(isOver('instagram', settings, usage, NOON), true);
+  assert.equal(isOver('reels', settings, usage, NOON + 5 * MINUTE - 1), false);
+  assert.equal(isOver('reels', settings, usage, NOON + 5 * MINUTE), true);
+  // Moving the clock back does not make it longer.
+  assert.equal(isOver('reels', settings, usage, NOON - MINUTE), true);
+  assert.equal(isOver('reels', settings, clearIgnores(usage, 'instagram'), NOON), false);
+  assert.equal(isOver('reels', settings, clearIgnores(usage, 'reels'), NOON), true);
+});
+
+test('ignoring a limit for today works only while the settings allow it', () => {
+  const usage = ignore(usedToday(10, 10), 'instagram', 'today', NOON);
+  assert.equal(isOver('instagram', limitsOf(5, 5), usage, NOON + 60 * MINUTE), false);
+  assert.equal(isOver('reels', limitsOf(5, 5), usage, NOON), true);
+  assert.equal(isOver('instagram', limitsOf(5, 5, false), usage, NOON), true);
+  assert.equal(isOver('instagram', limitsOf(5, 5), clearIgnores(usage, 'instagram'), NOON), true);
+
+  // Not allowing it keeps an ignore of 5 minutes.
+  const both = clearDayIgnores(ignore(usage, 'reels', 'five-minutes', NOON));
+  assert.equal(isOver('instagram', limitsOf(5, 5), both, NOON), true);
+  assert.equal(isOver('reels', limitsOf(5, 5), both, NOON), false);
+});
+
+test('writes time in hours and minutes', () => {
+  const texts = [0, 0.99, 34, 60, 90, 180].map((minutes) => formatTime(minutes * MINUTE));
+  assert.deepEqual(texts, ['0 min', '0 min', '34 min', '1 h', '1 h 30 min', '3 h']);
 });

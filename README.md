@@ -3,14 +3,14 @@
 # Touch Grass
 
 Use Instagram without the parts that keep you scrolling. Touch Grass opens Instagram inside the app
-and applies the filters you choose.
+and applies the filters you choose. You can also limit your time on it.
 
 **Status:** early beta for iPhone and Android. The Android version has not been tested with a real
 Instagram login yet.
 
 ## Filters
 
-You can combine these and change them at any time with the **Filters** button.
+You can combine these and change them at any time under **Settings > Filters**.
 
 | Filter | What it does |
 | --- | --- |
@@ -18,11 +18,23 @@ You can combine these and change them at any time with the **Filters** button.
 | **Allow reels from friends** | With Reels blocked, still opens a single reel sent to you in messages, but not the next one |
 | **Only people I follow** | Keeps your homepage and stories, but removes suggested posts, ads and Explore posts. Older posts from people you follow fill the feed instead |
 
+## Screen time
+
+Under **Settings > Screen time** you can set two daily limits, together or on their own:
+
+- **Instagram:** all your time on Instagram in this app, including Reels.
+- **Reels:** only the time you watch Reels.
+
+When a limit runs out, a screen covers the page and stops its video and sound. You can ignore the limit
+for 5 minutes or for the rest of the day. To make that harder, turn off **Allow ignoring for a day**.
+Everything starts again at midnight.
+
 ## Privacy
 
 - You log in on Instagram's own website. Touch Grass does not read or store your password.
 - There is no Touch Grass server and no analytics.
 - Your filter choices are saved only on your device.
+- How long you use Instagram and Reels today, and your limits, are saved only on your device.
 
 ## Limitations
 
@@ -35,6 +47,11 @@ You can combine these and change them at any time with the **Filters** button.
 - With a filter on, the homepage loads the next posts before you get to them. If your filters hide almost
   everything, or your connection is slow, you can still catch up with it and see a spinner. It stops
   after many hidden posts in a row and says "No posts to show", or "No more posts to show" below the posts you can see.
+- Screen time counts only Instagram in this app, not the official app or a browser. Time while you are
+  logged out is not counted, and neither is time in the settings.
+- Reels that play on the homepage count towards the Instagram limit, but not the Reels limit. The app
+  can also miss reels when Instagram's website changes.
+- Changing the date on your phone starts a new day, with new screen time.
 - On Android, "Log in with Facebook" probably won't work, and you cannot pull down to refresh.
 - On Android, keep **Android System WebView** updated in the Play Store. On old versions the filters
   can start too late.
@@ -131,8 +148,10 @@ GitHub runs the same checks on every push to `main` and on pull requests.
 | --- | --- |
 | `src/app` | Screens |
 | `src/filters` | Filter switches and saved settings |
+| `src/screen-time` | Screen time limits: the rules, the clock, the settings and the screen that covers the page |
 | `src/instagram/page-script.ts` | The script that filters Instagram's pages. Start here when a filter breaks. Restart Metro after changing it |
 | `src/instagram/feed-loader.ts` | Loads the homepage's next posts ahead, so that filters do not make you wait. Part of the page script |
+| `src/instagram/media-hold.ts` | Stops video and sound while the page is covered. Part of the page script |
 | `src/instagram/urls.ts` | Which links open in the app, in the browser or not at all |
 | `tests` | Tests for the filters and links |
 | `patches` | Changes to `react-native-webview` for Android: the filters start before Instagram's own scripts, and other websites stay out of the app when it is slow to answer. `npm install` applies them |

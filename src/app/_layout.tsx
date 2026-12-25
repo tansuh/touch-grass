@@ -1,11 +1,10 @@
-import { router, Stack, ThemeProvider } from 'expo-router';
+import { Stack, ThemeProvider } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useColorScheme } from 'react-native';
 
-import { TextButton } from '@/text-button';
 import { darkTheme, lightTheme } from '@/theme';
 
-// If a link starts the app on the filters, this opens Instagram underneath, so that Done has somewhere
+// If a link starts the app in the settings, this opens Instagram underneath, so that Done has somewhere
 // to go.
 export const unstable_settings = { anchor: 'index' };
 
@@ -18,12 +17,9 @@ export default function RootLayout() {
         <Stack.Screen name="index" options={{ title: 'Touch Grass' }} />
         {/* A modal, so Instagram stays loaded underneath. */}
         <Stack.Screen
-          name="filters"
-          options={{
-            title: 'Filters',
-            presentation: 'modal',
-            headerRight: () => <TextButton inHeader title="Done" onPress={() => router.back()} />,
-          }}
+          name="settings"
+          // The settings have their own header, with a way back to their menu.
+          options={{ presentation: 'modal', headerShown: false }}
         />
       </Stack>
     </ThemeProvider>

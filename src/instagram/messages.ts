@@ -7,6 +7,10 @@ export const PROBLEM_PREFIX = 'filter-problem:';
 export const LOGIN_STARTED = 'login:yes';
 export const LOGIN_ENDED = 'login:no';
 
+/** Sent when a page load or anything on the page changes whether the user is watching reels. */
+export const REELS_STARTED = 'reels:on';
+export const REELS_ENDED = 'reels:off';
+
 /** Sent once per page load, when the page can be used but may still be loading pictures. */
 export const PAGE_READY = 'page:ready';
 

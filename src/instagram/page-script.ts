@@ -1,6 +1,14 @@
 import type { FilterSettings } from '../filters/settings';
 import { createFeedLoader, type PageInfo } from './feed-loader';
-import { LOGIN_ENDED, LOGIN_STARTED, PAGE_READY, PROBLEM_PREFIX } from './messages';
+import { createMediaHold } from './media-hold';
+import {
+  LOGIN_ENDED,
+  LOGIN_STARTED,
+  PAGE_READY,
+  PROBLEM_PREFIX,
+  REELS_ENDED,
+  REELS_STARTED,
+} from './messages';
 
 /*
  * This file runs inside instagram.com, before the page's own scripts, and not in React Native.
@@ -10,11 +18,17 @@ import { LOGIN_ENDED, LOGIN_STARTED, PAGE_READY, PROBLEM_PREFIX } from './messag
  * all in `classify`, `cssFor`, `findReels`, `findViewer`, `checkShape`, `filterFeed`,
  * `requestFollowingPosts` and `allowZoom`.
  * `feed-loader.ts` loads the home feed ahead, so that the user does not wait for the next posts.
+ *
+ * For the screen time limits, this also tells the app when the user is watching reels, and lets the app
+ * stop the page while it is covered. That works without any filter too. See `isInReels`,
+ * `media-hold.ts` and `__touchGrassApp`.
  */
 
 declare global {
   interface Window {
     __touchGrass?: boolean;
+    /** What the app calls when a screen time limit runs out. */
+    __touchGrassApp?: { hold(on: boolean): void; leaveReels(): void };
     ReactNativeWebView?: { postMessage(message: string): void };
   }
 }
@@ -83,6 +97,7 @@ export function run(settings: FilterSettings) {
   if (window.__touchGrass || !/(^|\.)instagram\.com$/.test(location.hostname)) return;
 
   const anyFilter = settings.blockReels || settings.followingOnly;
+  const hold = createMediaHold({ isInReels, isOnScreen, isLeaving: () => leaving });
 
   // Tells the app that the filters may not be working. Send only a fixed code, never page content.
   const reported: Record<string, boolean> = {};
@@ -810,44 +825,46 @@ export function run(settings: FilterSettings) {
       findReels(value);
       // The post that is already open may turn out to be a reel.
       if (!leaving && isBlocked(location.pathname)) onRoute();
+      reportReels();
     } catch {
       report('reel-error');
     }
   }
 
-  // Both the data inside the page and the data loaded while scrolling go through JSON.parse.
-  if (anyFilter) {
-    const parse = JSON.parse;
-    JSON.parse = function (this: unknown, ...args: Parameters<typeof parse>) {
-      const loaded = loader?.open(args[0]);
-      if (loaded) {
-        try {
-          if (!loaded.isRead && settings.blockReels) noticeReels(loaded.root);
-          if (!loaded.isRead) {
-            // The state is that of the new feed by now.
-            if (loaded.isOld) filterOldFeed(loaded.feed);
-            else filterFeed(loaded.feed, '', loaded.count);
-          }
-        } catch {
-          report('feed-error');
+  // Both the data inside the page and the data loaded while scrolling go through JSON.parse. Without
+  // filters, this only looks for reels and changes nothing.
+  const parse = JSON.parse;
+  JSON.parse = function (this: unknown, ...args: Parameters<typeof parse>) {
+    const loaded = loader?.open(args[0]);
+    if (loaded) {
+      try {
+        if (!loaded.isRead) {
+          noticeReels(loaded.root);
+          // The state is that of the new feed by now.
+          if (loaded.isOld) filterOldFeed(loaded.feed);
+          else filterFeed(loaded.feed, '', loaded.count);
         }
-        loaded.isRead = true;
-        return loaded.root;
+      } catch {
+        report('feed-error');
       }
-      const result = parse.apply(this as JSON, args);
-      if (typeof args[0] === 'string' && args[0].includes(FEED_KEY)) {
-        try {
-          findFeeds(result, args[0]);
-        } catch {
-          report('feed-error');
-        }
+      loaded.isRead = true;
+      return loaded.root;
+    }
+    const result = parse.apply(this as JSON, args);
+    if (anyFilter && typeof args[0] === 'string' && args[0].includes(FEED_KEY)) {
+      try {
+        findFeeds(result, args[0]);
+      } catch {
+        report('feed-error');
       }
-      if (settings.blockReels && typeof args[0] === 'string' && args[0].includes('"clips"')) {
-        noticeReels(result);
-      }
-      return result;
-    };
+    }
+    if (typeof args[0] === 'string' && args[0].includes('"clips"')) {
+      noticeReels(result);
+    }
+    return result;
+  };
 
+  if (anyFilter) {
     // Posts on the homepage without any feed data mean that it no longer comes through here.
     // Wait for three checks in a row, as the last page's posts can stay while the homepage loads.
     let checks = 0;
@@ -1204,6 +1221,34 @@ export function run(settings: FilterSettings) {
     }
   }
 
+  // Whether the user is watching reels, for their screen time limit. Reels on the homepage do not count.
+  function isInReels() {
+    const { page, id } = classify(location.pathname);
+    if (page === 'reels' || page === 'reel') return true;
+    if (page === 'post') return reelCodes.has(id!) || !!findViewer();
+    return page === 'messages' && !!findViewer();
+  }
+  // Starts as null, so that each page says it once.
+  let inReels: boolean | null = null;
+  function reportReels() {
+    // Until the next page says so, the user has not left.
+    if (leaving) return;
+    const now = isInReels();
+    if (now === inReels) return;
+    inReels = now;
+    window.ReactNativeWebView?.postMessage(now ? REELS_STARTED : REELS_ENDED);
+  }
+  // A viewer on top of a chat opens and closes without another address. Let the page react to a tap
+  // first.
+  for (const name of ['play', 'click']) {
+    window.addEventListener(name, () => setTimeout(reportReels, 0), true);
+  }
+  setInterval(() => {
+    // Logging in does not always change the address either.
+    reportLogin();
+    reportReels();
+  }, 1000);
+
   function onRoute() {
     reportLogin();
     const path = location.pathname;
@@ -1224,8 +1269,9 @@ export function run(settings: FilterSettings) {
     }
     const justMoved = read('path') !== path;
     write('path', path);
-    // A post may turn out to be a blocked reel, so never go back to one.
-    if (target.page !== 'reel' && target.page !== 'post') {
+    // A post may turn out to be a blocked reel, so never go back to one. The app also uses this to leave
+    // the Reels tab.
+    if (target.page !== 'reel' && target.page !== 'post' && target.page !== 'reels') {
       // Login pages send the user on, maybe to a blocked page, so never go back to one either.
       const sendsOn = /^\/accounts\//.test(path) || /[?&]next=/.test(location.search);
       write('safe', sendsOn ? '/' : path + location.search);
@@ -1250,6 +1296,7 @@ export function run(settings: FilterSettings) {
     startPulling();
     allowZoom();
     if (settings.blockReels) checkViewer(justMoved);
+    reportReels();
   }
 
   for (const name of ['pushState', 'replaceState'] as const) {
@@ -1262,7 +1309,12 @@ export function run(settings: FilterSettings) {
   }
   window.addEventListener('popstate', onRoute);
   window.addEventListener('pageshow', (event) => {
-    if (event.persisted) onRoute();
+    if (!event.persisted) return;
+    // The app knows only the last page, so say everything again. It then also repeats a hold.
+    hold(false);
+    loggingIn = null;
+    inReels = null;
+    onRoute();
   });
 
   // Whether a link in a locked viewer opens another post or reel.
@@ -1286,5 +1338,13 @@ export function run(settings: FilterSettings) {
   );
 
   window.__touchGrass = true;
+  window.__touchGrassApp = {
+    hold,
+    leaveReels() {
+      // The user asked for this, so it is not a page that keeps leading back here.
+      write('returns', null);
+      leave();
+    },
+  };
   onRoute();
 }

@@ -2691,3 +2691,280 @@ test.describe('a list that draws only the posts near the screen', () => {
     });
   }
 });
+
+/** What the script told the app about reels, in order. */
+const reelMessages = (site: Site) => site.messages.filter((message) => message.startsWith('reels:'));
+const CLIP = JSON.stringify({ items: [{ code: 'AAA', product_type: 'clips' }, { code: 'PPP', product_type: 'feed' }] });
+
+test.describe('watching reels, with every filter off', () => {
+  for (const path of ['/reels/', '/reels/AAA/', '/reel/AAA/', '/someone/reel/AAA/', '/someone/reels/']) {
+    test(`is told to the app at ${path}, on load and after another page`, async ({ site }) => {
+      await site.open(path, OFF, 'Page');
+      await expect.poll(() => reelMessages(site)).toEqual(['reels:on']);
+      await site.push('/someone/');
+      await expect.poll(() => reelMessages(site)).toEqual(['reels:on', 'reels:off']);
+      await site.push(path);
+      await expect.poll(() => reelMessages(site)).toEqual(['reels:on', 'reels:off', 'reels:on']);
+      expect(site.loads).toEqual([path]);
+    });
+  }
+
+  for (const when of ['before', 'after']) {
+    test(`is told at the address of a post, with its data ${when} it opens`, async ({ site, page }) => {
+      const read = () => page.evaluate((text) => void JSON.parse(text), CLIP);
+      await site.open('/', OFF, 'Page');
+      if (when === 'before') await read();
+      await site.push('/p/AAA/');
+      if (when === 'after') {
+        await expect.poll(() => reelMessages(site)).toEqual(['reels:off']);
+        await read();
+      }
+      await expect.poll(() => reelMessages(site)).toEqual(['reels:off', 'reels:on']);
+    });
+  }
+
+  test('is told while a viewer is open on top of a chat', async ({ site, page }) => {
+    await site.open('/direct/t/1/', OFF, chat(REELS));
+    await expect.poll(() => reelMessages(site)).toEqual(['reels:off']);
+    await page.getByText('Open').click();
+    await expect.poll(() => reelMessages(site)).toEqual(['reels:off', 'reels:on']);
+    // It closes without a tap or another address.
+    await page.evaluate(() => document.querySelector('#viewer')!.remove());
+    await expect.poll(() => reelMessages(site)).toEqual(['reels:off', 'reels:on', 'reels:off']);
+  });
+
+  for (const [name, path, body] of [
+    ['a photo', '/p/PPP/', '<p>Photo</p>'],
+    ['a reel on the homepage', '/', '<article><a href="/someone/reel/AAA/">Reel</a><video style="width: 100%"></video></article>'],
+    ['a story', '/stories/someone/1/', REELS],
+    ["a friend's own full-screen video", '/direct/t/1/', viewer(slide('first'), '')],
+  ] as const) {
+    test(`is not ${name}`, async ({ site, page }) => {
+      await site.open(path, OFF, body);
+      await page.evaluate((text) => void JSON.parse(text), CLIP);
+      if (body.includes('<video')) await play(page, 'video');
+      await page.waitForTimeout(1300);
+      expect(reelMessages(site)).toEqual(['reels:off']);
+    });
+  }
+
+  test('leaves the feed and its requests alone', async ({ site, page }) => {
+    await site.open('/', OFF, '<main></main>');
+    const edge = (code: string, following: boolean) => ({
+      node: { media: { id: code, code, product_type: 'clips', user: { pk: code, friendship_status: { following } } } },
+    });
+    const feed = JSON.stringify({
+      xdt_api__v1__feed__timeline__connection: {
+        edges: [edge('AAA', true), edge('BBB', false), { node: { ad: { items: [] } } }],
+        page_info: { has_next_page: true, end_cursor: 'next' },
+      },
+    });
+    expect(await page.evaluate((text) => JSON.stringify(JSON.parse(text)), feed)).toBe(feed);
+    const body = 'doc_id=1&variables=' + encodeURIComponent('{"after":null,"variant":"home","data":{}}');
+    await page.evaluate((text) => {
+      const request = new XMLHttpRequest();
+      request.open('POST', '/graphql/query');
+      request.send(text);
+    }, body);
+    await expect.poll(() => site.dataRequests).toEqual([body]);
+    await page.waitForTimeout(500);
+    expect(site.dataRequests).toEqual([body]);
+    expect(site.messages.filter((message) => message.startsWith('filter-problem:'))).toEqual([]);
+  });
+});
+
+test.describe('while the app covers the page', () => {
+  const hold = (page: Page, on: boolean) => page.evaluate((value) => window.__touchGrassApp!.hold(value), on);
+  const VIDEOS = '<video id="playing"></video><video id="paused"></video><input>';
+  /** Plays a sound that is not in the document. */
+  const playSound = (page: Page) =>
+    page.evaluate(() => {
+      const sound = new Audio();
+      Object.assign(window, { sound });
+      sound.play().catch(() => {});
+    });
+  const isSoundPaused = (page: Page) => page.evaluate(() => (window as any).sound.paused);
+
+  test('nothing plays, and what was playing or tried to play goes on after it', async ({ site, page }) => {
+    await site.open('/reels/', OFF, VIDEOS);
+    await play(page, '#playing');
+    await playSound(page);
+    await page.locator('input').focus();
+    await hold(page, true);
+    await hold(page, true);
+    expect(await isPaused(page, '#playing')).toBe(true);
+    expect(await isSoundPaused(page)).toBe(true);
+    // Closes the keyboard.
+    await expect(page.locator('input')).not.toBeFocused();
+
+    const refused = await page.evaluate(() =>
+      document.querySelector<HTMLVideoElement>('#paused')!.play().catch((error) => error.name),
+    );
+    expect(refused).toBe('NotAllowedError');
+    expect(await isPaused(page, '#paused')).toBe(true);
+
+    await hold(page, false);
+    expect(await isPaused(page, '#playing')).toBe(false);
+    expect(await isSoundPaused(page)).toBe(false);
+    expect(await isPaused(page, '#paused')).toBe(false);
+  });
+
+  test('a video that never tried to play stays paused after it', async ({ site, page }) => {
+    await site.open('/reels/', OFF, VIDEOS);
+    await play(page, '#playing');
+    await hold(page, true);
+    await hold(page, false);
+    expect(await isPaused(page, '#playing')).toBe(false);
+    expect(await isPaused(page, '#paused')).toBe(true);
+    await play(page, '#paused');
+    expect(await isPaused(page, '#paused')).toBe(false);
+  });
+
+  const SLIDES = viewer(slide('first') + slide('second') + slide('third'));
+
+  test('a reel that opened during it starts after it, also at its own address', async ({ site, page }) => {
+    await site.open('/reels/', OFF, SLIDES);
+    await hold(page, true);
+    await play(page, '#first');
+    // Instagram may prepare the next one, which is not on the screen.
+    await play(page, '#second');
+    await site.push('/reels/AAA/');
+    await hold(page, false);
+    expect(await isPaused(page, '#first')).toBe(false);
+    expect(await isPaused(page, '#second')).toBe(true);
+    expect(await isPaused(page, '#third')).toBe(true);
+  });
+
+  test('only the last video that tried to play starts after it', async ({ site, page }) => {
+    await site.open('/reels/', OFF, '<video id="one"></video><video id="two"></video>');
+    await hold(page, true);
+    await play(page, '#one');
+    await play(page, '#two');
+    await hold(page, false);
+    expect(await isPaused(page, '#one')).toBe(true);
+    expect(await isPaused(page, '#two')).toBe(false);
+  });
+
+  test('a video that tried to play does not start on another page, or once it is removed', async ({ site, page }) => {
+    await site.open('/reels/', OFF, SLIDES);
+    await hold(page, true);
+    await play(page, '#first');
+    await site.push('/someone/');
+    await hold(page, false);
+    expect(await isPaused(page, '#first')).toBe(true);
+
+    await site.push('/reels/');
+    await hold(page, true);
+    await play(page, '#first');
+    const stayedPaused = await page.evaluate(() => {
+      const video = document.querySelector<HTMLVideoElement>('#first')!;
+      video.remove();
+      window.__touchGrassApp!.hold(false);
+      return video.paused;
+    });
+    expect(stayedPaused).toBe(true);
+  });
+
+  test('a video that is added and plays by itself is stopped', async ({ site, page }) => {
+    await site.open('/reels/', OFF, VIDEOS);
+    await hold(page, true);
+    // The browser starts it without the page's own `play`. Another frame still has the original one.
+    await page.evaluate(() => {
+      const frame = document.body.appendChild(document.createElement('iframe'));
+      const { play } = (frame.contentWindow as unknown as typeof globalThis).HTMLMediaElement.prototype;
+      const video = document.body.appendChild(document.createElement('video'));
+      video.id = 'added';
+      // Stopped at once, before the page itself hears that it plays.
+      Object.assign(window, { heard: [] });
+      video.addEventListener('play', () => (window as any).heard.push(video.paused));
+      play.call(video).catch(() => {});
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).heard)).toEqual([true]);
+    await page.waitForTimeout(300);
+    expect(await isPaused(page, '#added')).toBe(true);
+    await hold(page, false);
+    expect(await isPaused(page, '#added')).toBe(false);
+  });
+
+  test('nothing goes on after it when the page has moved on or removed the video', async ({ site, page }) => {
+    await site.open('/reels/', OFF, VIDEOS);
+    await play(page, '#playing');
+    await hold(page, true);
+    await site.push('/someone/');
+    await hold(page, false);
+    expect(await isPaused(page, '#playing')).toBe(true);
+
+    await play(page, '#playing');
+    await hold(page, true);
+    const stayedPaused = await page.evaluate(() => {
+      const video = document.querySelector<HTMLVideoElement>('#playing')!;
+      video.remove();
+      window.__touchGrassApp!.hold(false);
+      return video.paused;
+    });
+    expect(stayedPaused).toBe(true);
+  });
+});
+
+test('a login that does not change the address is told to the app', async ({ site, page }) => {
+  const logins = () => site.messages.filter((message) => message.startsWith('login:'));
+  await site.open('/', OFF, 'Page');
+  await expect.poll(logins).toEqual(['login:yes']);
+  await page.evaluate(() => {
+    document.cookie = 'ds_user_id=42';
+  });
+  await expect.poll(logins).toEqual(['login:yes', 'login:no']);
+  expect(site.loads).toEqual(['/']);
+});
+
+/** Later, as this page is gone by the time that it would answer. */
+const leaveReels = (page: Page) =>
+  page.evaluate(() => void setTimeout(() => window.__touchGrassApp!.leaveReels()));
+
+for (const [name, settings] of [
+  ['off', OFF],
+  ['on', BLOCK_REELS],
+] as const) {
+  test.describe(`leaving reels when their time is up, with Block Reels ${name}`, () => {
+    test('leads back to the chat each time', async ({ site, page }) => {
+      await site.open('/direct/t/1/', settings, chat(REELS));
+      for (let times = 1; times <= 5; times++) {
+        await page.goto(`${ORIGIN}/reel/AAA/`);
+        await expect.poll(() => reelMessages(site).at(-1)).toBe('reels:on');
+        await leaveReels(page);
+        await expect(page).toHaveURL(`${ORIGIN}/direct/t/1/`);
+        await expect.poll(() => reelMessages(site).at(-1)).toBe('reels:off');
+      }
+    });
+
+    test('closes a viewer on top of a chat', async ({ site, page }) => {
+      await site.open('/direct/t/1/', settings, chat(REELS));
+      await page.getByText('Open').click();
+      await play(page, '#first');
+      await expect.poll(() => reelMessages(site).at(-1)).toBe('reels:on');
+      await leaveReels(page);
+      await expect(page.locator('#viewer')).toHaveCount(0);
+      await expect.poll(() => reelMessages(site).at(-1)).toBe('reels:off');
+      await expect(page).toHaveURL(`${ORIGIN}/direct/t/1/`);
+    });
+  });
+}
+
+test('leaving the Reels tab leads back to the page before it, more than three times in a row', async ({ site, page }) => {
+  await site.open('/someone/?x=1', OFF, 'Page');
+  for (let times = 1; times <= 5; times++) {
+    await site.push('/reels/');
+    await site.push('/reels/AAA/');
+    await leaveReels(page);
+    await expect.poll(() => site.loads.length).toBe(times + 1);
+    await expect(page).toHaveURL(`${ORIGIN}/someone/?x=1`);
+    await page.waitForLoadState();
+  }
+});
+
+test('leaving the Reels tab leads to the homepage when it was the first page', async ({ site, page }) => {
+  await site.open('/reels/', OFF, 'Page');
+  await leaveReels(page);
+  await expect(page).toHaveURL(`${ORIGIN}/`);
+  await expect.poll(() => reelMessages(site)).toEqual(['reels:on', 'reels:off']);
+});

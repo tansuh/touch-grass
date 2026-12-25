@@ -4,17 +4,43 @@ import { createRoot } from 'react-dom/client';
 
 /** Stand-ins for everything native that `InstagramView` uses, so that it can run in a browser. */
 const Box = ({ children }: { children?: ReactNode }) => <div>{children}</div>;
+const Button = ({ children, onPress }: { children?: ReactNode; onPress?: () => void }) => (
+  <button onClick={onPress}>{children}</button>
+);
 export {
   Box as KeyboardAvoidingView,
-  Box as Pressable,
+  Button as Pressable,
   Box as SafeAreaView,
+  Box as ScrollView,
   Box as Text,
-  Box as TouchableOpacity,
-  Box as View,
+  Button as TouchableOpacity,
+};
+type ViewProps = {
+  children?: ReactNode;
+  pointerEvents?: string;
+  accessibilityElementsHidden?: boolean;
+  importantForAccessibility?: string;
+};
+/** Is `inert` if nothing can reach what is in it: not a finger, VoiceOver or TalkBack. */
+export const View = (props: ViewProps) => {
+  const isInert =
+    props.pointerEvents === 'none' &&
+    props.accessibilityElementsHidden === true &&
+    props.importantForAccessibility === 'no-hide-descendants';
+  return <div inert={isInert}>{props.children}</div>;
 };
 export const ActivityIndicator = () => <progress />;
 // Without the animation, as if the phone asks for less motion.
 export const FadeOut = { duration() {} };
+export const AccessibilityInfo = { announceForAccessibility() {} };
+const stateListeners = new Set<() => void>();
+export const AppState = {
+  currentState: 'active',
+  addEventListener(_name: string, listener: () => void) {
+    stateListeners.add(listener);
+    return { remove: () => void stateListeners.delete(listener) };
+  },
+};
 export const Linking = { openURL: async () => {} };
 // A test can change this before it opens the view.
 export const Platform = { OS: 'android' };
@@ -23,8 +49,15 @@ export const DefaultTheme = { colors: {} };
 export const DarkTheme = DefaultTheme;
 export const useTheme = () => DefaultTheme;
 export const useHeaderHeight = () => 0;
-// The saved filters, and `Animated`.
-export default { getItemSync: () => null, setItemSync() {}, View: Box };
+// The saved settings, and `Animated`.
+export default {
+  getItemSync: (key: string) => app.saved[key] ?? null,
+  setItemSync(key: string, value: string) {
+    if (app.isDiskFull) throw new Error('The disk is full');
+    app.saved[key] = value;
+  },
+  View,
+};
 
 /**
  * What the test sees: the web view's props, how many there have been, how often they were told to
@@ -37,7 +70,17 @@ export const app = {
   /** The scripts, and `reload` for each reload, in order. */
   scripts: [] as string[],
   back: () => false,
-  /** Whether the screen is in front, and not under the filters. */
+  /** What is saved on the phone. */
+  saved: {} as Record<string, string>,
+  isDiskFull: false,
+  /** Whether the web view shows its error, with "Try again". */
+  hasError: false,
+  /** Whether the app is in use, `active`, or not. */
+  setAppState(state: string) {
+    AppState.currentState = state;
+    stateListeners.forEach((listener) => listener());
+  },
+  /** Whether the screen is in front, and not under the settings. */
   setFocused(focused: boolean) {
     isFocused = focused;
     listeners.forEach((listener) => listener());
@@ -81,7 +124,7 @@ export function WebView({ ref, ...props }: typeof app.webView & { ref?: Ref<obje
   useEffect(() => {
     app.webViews++;
   }, []);
-  return null;
+  return <main>{app.hasError && (props.renderError as unknown as () => ReactNode)()}</main>;
 }
 
 export function show(view: ReactNode) {

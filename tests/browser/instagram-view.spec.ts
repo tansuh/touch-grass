@@ -2,10 +2,12 @@ import { expect, test, type Page } from '@playwright/test';
 import { buildSync } from 'esbuild';
 
 import type { setFilter as SetFilter } from '../../src/filters/settings';
+import type * as Store from '../../src/screen-time/store';
 import type { app as App } from './native-stubs';
 
 declare const app: typeof App;
 declare const setFilter: typeof SetFilter;
+declare const store: typeof Store;
 
 const STUBS = './tests/browser/native-stubs.tsx';
 const NATIVE = [
@@ -23,9 +25,10 @@ async function open(page: Page, os = 'android') {
     stdin: {
       contents: `import { InstagramView } from '@/instagram/instagram-view';
         import { setFilter } from '@/filters/settings';
+        import * as store from '@/screen-time/store';
         import { app, Platform, show } from '${STUBS}';
         Platform.OS = '${os}';
-        Object.assign(window, { app, setFilter });
+        Object.assign(window, { app, setFilter, store });
         show(<InstagramView />);`,
       loader: 'tsx',
       resolveDir: '.',
@@ -247,4 +250,354 @@ test('hides the old page before it applies changed filters, and shows it again a
   await page.evaluate(() => app.webView.onLoadEnd({ nativeEvent: { url: '', code: -2, description: 'No connection' } }));
   expect(await run(page)).toEqual(['script']);
   expect(await opacity()).toBe('');
+});
+
+test.describe('screen time', () => {
+  const HOLD = 'window.__touchGrassApp?.hold(true); true;';
+  const LET_GO = 'window.__touchGrassApp?.hold(false); true;';
+  const LEAVE = 'window.__touchGrassApp?.leaveReels(); true;';
+  const send = (page: Page, name: string, nativeEvent: object) =>
+    page.evaluate(([event, data]) => app.webView[event as string]({ nativeEvent: data }), [name, nativeEvent] as const);
+  const say = async (page: Page, ...messages: string[]) => {
+    for (const data of messages) await send(page, 'onMessage', { data });
+  };
+  /** The scripts that the page got since the last time, without the check of its background. */
+  const scripts = (page: Page) =>
+    page.evaluate(() => app.scripts.splice(0).filter((script) => script.includes('__touchGrassApp')));
+  const minutes = (page: Page, count: number) => page.clock.runFor(count * 60_000);
+  /** The seconds that are saved for Instagram and for Reels. */
+  const usage = (page: Page) =>
+    page.evaluate(() => {
+      const { used } = JSON.parse(app.saved['screen-time-usage']);
+      return [Math.round(used.instagram / 1000), Math.round(used.reels / 1000)];
+    });
+  const anyCover = (page: Page) => page.getByText("Time's up");
+  const cover = (page: Page, name: string) => page.getByText(`Time's up for ${name}`);
+  const URL = 'https://www.instagram.com/';
+
+  /** Opens the app at noon with these limits, on a page that is ready. */
+  async function start(page: Page, instagram: number | null, reels: number | null, os = 'android') {
+    await page.clock.install({ time: new Date(2026, 2, 3, 12) });
+    await open(page, os);
+    await page.evaluate(
+      ([all, some]) => {
+        store.setLimit('instagram', all);
+        store.setLimit('reels', some);
+      },
+      [instagram, reels],
+    );
+    await say(page, 'login:no', 'reels:off', 'page:ready');
+    await page.clock.runFor(50);
+  }
+
+  test('counts reels for both limits, and the rest only for Instagram', async ({ page }) => {
+    await start(page, null, null);
+    await minutes(page, 1);
+    await say(page, 'reels:on');
+    await minutes(page, 2);
+    await say(page, 'reels:off');
+    await minutes(page, 1);
+    await page.evaluate(() => app.setAppState('inactive'));
+    const [all, reels] = await usage(page);
+    expect(Math.abs(all - 240)).toBeLessThan(3);
+    expect(Math.abs(reels - 120)).toBeLessThan(3);
+    // Nothing covers the page without a limit, and nothing is said to it.
+    await expect(anyCover(page)).toHaveCount(0);
+    expect(await scripts(page)).toEqual([]);
+  });
+
+  const reload = (page: Page) => page.evaluate(() => app.webView.onContentProcessDidTerminate({}));
+  for (const [name, stop, goOn] of [
+    [
+      'in the settings',
+      (page: Page) => page.evaluate(() => app.setFocused(false)),
+      (page: Page) => page.evaluate(() => app.setFocused(true)),
+    ],
+    [
+      'in the background',
+      (page: Page) => page.evaluate(() => app.setAppState('background')),
+      (page: Page) => page.evaluate(() => app.setAppState('active')),
+    ],
+    ['in a login', (page: Page) => say(page, 'login:yes'), (page: Page) => say(page, 'login:no')],
+    ['before the page is ready', reload, (page: Page) => say(page, 'page:ready')],
+  ] as const) {
+    test(`counts nothing ${name}`, async ({ page }) => {
+      await start(page, 5, 5);
+      await say(page, 'reels:on');
+      await page.clock.runFor(10_000);
+      await stop(page);
+      await page.clock.runFor(100);
+      const before = await usage(page);
+      await minutes(page, 30);
+      expect(await usage(page)).toEqual(before);
+      await goOn(page);
+      await page.clock.runFor(20_000);
+      await expect(anyCover(page)).toHaveCount(0);
+      const [all, reels] = await usage(page);
+      for (const [now, then] of [[all, before[0]], [reels, before[1]]]) {
+        expect(now - then).toBeGreaterThan(10);
+        expect(now - then).toBeLessThan(25);
+      }
+    });
+  }
+
+  test('a phone that suspends the app without a word adds at most a few seconds', async ({ page }) => {
+    await start(page, 5, null);
+    // The time jumps, and each timer runs once.
+    await page.clock.fastForward(60 * 60_000);
+    await page.clock.runFor(100);
+    await expect(anyCover(page)).toHaveCount(0);
+    await page.evaluate(() => app.setAppState('background'));
+    expect((await usage(page))[0]).toBeLessThan(10);
+  });
+
+  for (const os of ['ios', 'android']) {
+    test(`covers and stops Instagram when its time runs out, without loading it again, on ${os}`, async ({ page }) => {
+      await start(page, 5, null, os);
+      await minutes(page, 4.9);
+      await expect(anyCover(page)).toHaveCount(0);
+      await expect(page.locator('[inert] main')).toHaveCount(0);
+      expect(await scripts(page)).toEqual([]);
+
+      await minutes(page, 0.2);
+      await expect(cover(page, 'Instagram')).toBeVisible();
+      await expect(page.getByText('You have reached your limit of 5 min for today.')).toBeVisible();
+      await expect(page.getByText('Back to Instagram')).toHaveCount(0);
+      await expect(page.locator('[inert] main')).toHaveCount(1);
+      expect(await scripts(page)).toEqual([HOLD]);
+      // Android's button leaves the app, also if the page could go back.
+      await page.evaluate(() => app.webView.onNavigationStateChange({ canGoBack: true }));
+      expect(await page.evaluate(() => app.back())).toBe(false);
+      // The time while it is covered does not count.
+      const before = await usage(page);
+      await minutes(page, 30);
+      expect(await usage(page)).toEqual(before);
+
+      await page.getByText('Ignore for 5 minutes').click();
+      await page.clock.runFor(100);
+      await expect(anyCover(page)).toHaveCount(0);
+      await expect(page.locator('[inert] main')).toHaveCount(0);
+      expect(await scripts(page)).toEqual([LET_GO]);
+      expect(await page.evaluate(() => app.back())).toBe(true);
+      await minutes(page, 4.9);
+      await expect(anyCover(page)).toHaveCount(0);
+      await minutes(page, 0.2);
+      await expect(cover(page, 'Instagram')).toBeVisible();
+
+      await page.getByText('Ignore for today').click();
+      await minutes(page, 60);
+      await expect(anyCover(page)).toHaveCount(0);
+      expect(await page.evaluate(() => [app.webViews, app.reloads])).toEqual([1, 0]);
+    });
+
+    test(`shows "Try again" and counts nothing after a failed load, until a page has loaded, on ${os}`, async ({ page }) => {
+      await start(page, 5, null, os);
+      const fail = async () => {
+        await page.evaluate(() => {
+          app.hasError = true;
+        });
+        await send(page, 'onLoadEnd', { url: '', code: -2, description: 'No connection' });
+        await page.clock.runFor(100);
+      };
+      const tryAgain = async () => {
+        await page.getByRole('button', { name: 'Try again' }).click();
+        await page.evaluate(() => {
+          app.hasError = false;
+        });
+        await send(page, 'onLoadStart', { url: URL });
+        await page.clock.runFor(100);
+      };
+      const recoveries = [() => say(page, 'page:ready'), () => send(page, 'onLoadEnd', { url: URL })];
+
+      await minutes(page, 1);
+      for (const recover of recoveries) {
+        await fail();
+        await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+        const before = await usage(page);
+        await minutes(page, 30);
+        await tryAgain();
+        await minutes(page, 1);
+        expect(await usage(page)).toEqual(before);
+        await recover();
+        await page.clock.runFor(20_000);
+        const counted = (await usage(page))[0] - before[0];
+        expect(counted).toBeGreaterThan(10);
+        expect(counted).toBeLessThan(25);
+      }
+
+      await minutes(page, 5);
+      await expect(cover(page, 'Instagram')).toBeVisible();
+      for (const recover of recoveries) {
+        await scripts(page);
+        await fail();
+        await expect(anyCover(page)).toHaveCount(0);
+        await expect(page.locator('[inert]')).toHaveCount(0);
+        const reloads = await page.evaluate(() => app.reloads);
+        await tryAgain();
+        expect(await page.evaluate(() => app.reloads)).toBe(reloads + 1);
+        if (os === 'android') await send(page, 'onLoadEnd', { url: `${URL}old/` });
+        await page.clock.runFor(2000);
+        await expect(anyCover(page)).toHaveCount(0);
+        // The old page behind the error stays silent.
+        expect(await scripts(page)).not.toContain(LET_GO);
+        await recover();
+        await page.clock.runFor(100);
+        await expect(cover(page, 'Instagram')).toBeVisible();
+        expect(await scripts(page)).toContain(HOLD);
+      }
+    });
+  }
+
+  test('covers only reels when their time runs out, and leads back to Instagram', async ({ page }) => {
+    await start(page, null, 5);
+    await minutes(page, 20);
+    await say(page, 'reels:on');
+    await minutes(page, 5.1);
+    await expect(cover(page, 'Reels')).toBeVisible();
+    expect(await scripts(page)).toEqual([HOLD]);
+    await page.getByText('Back to Instagram').click();
+    expect(await scripts(page)).toEqual([LEAVE]);
+    expect(await page.evaluate(() => app.back())).toBe(true);
+    expect(await scripts(page)).toEqual([LEAVE]);
+    // Until the next page is there.
+    await expect(cover(page, 'Reels')).toBeVisible();
+    await say(page, 'reels:off');
+    await page.clock.runFor(100);
+    await expect(anyCover(page)).toHaveCount(0);
+    await say(page, 'reels:on');
+    await page.clock.runFor(100);
+    await expect(cover(page, 'Reels')).toBeVisible();
+  });
+
+  test('shows the limit of Instagram first, and each is ignored on its own', async ({ page }) => {
+    await start(page, 5, 5);
+    await say(page, 'reels:on');
+    await minutes(page, 5.1);
+    await expect(cover(page, 'Instagram')).toBeVisible();
+    await expect(cover(page, 'Reels')).toHaveCount(0);
+    await page.getByText('Ignore for today').click();
+    await page.clock.runFor(100);
+    await expect(cover(page, 'Reels')).toBeVisible();
+    await page.getByText('Ignore for today').click();
+    await page.clock.runFor(100);
+    await expect(anyCover(page)).toHaveCount(0);
+  });
+
+  test('stays silent behind the settings after a higher limit, until the user is back', async ({ page }) => {
+    await start(page, null, 5);
+    await say(page, 'reels:on');
+    await minutes(page, 5.1);
+    await expect(cover(page, 'Reels')).toBeVisible();
+    expect(await scripts(page)).toEqual([HOLD]);
+    await page.evaluate(() => app.setFocused(false));
+    await page.evaluate(() => store.setLimit('reels', 30));
+    await page.clock.runFor(2000);
+    await expect(anyCover(page)).toHaveCount(0);
+    expect(await scripts(page)).toEqual([]);
+    await page.evaluate(() => app.setFocused(true));
+    await page.clock.runFor(100);
+    expect(await scripts(page)).toEqual([LET_GO]);
+
+    // A lower limit stops the page at once, also behind the settings.
+    await page.evaluate(() => app.setFocused(false));
+    await page.evaluate(() => store.setLimit('reels', 5));
+    await page.clock.runFor(100);
+    expect(await scripts(page)).toEqual([HOLD]);
+  });
+
+  test('holds each page that loads while it is covered', async ({ page }) => {
+    await start(page, 5, null);
+    await minutes(page, 5.1);
+    expect(await scripts(page)).toEqual([HOLD]);
+    await send(page, 'onLoadStart', { url: URL });
+    for (const message of ['login:no', 'reels:off', 'page:ready']) {
+      await say(page, message);
+      expect(await scripts(page), message).toEqual([HOLD]);
+    }
+    await send(page, 'onLoadEnd', { url: URL });
+    expect(await scripts(page)).toEqual([HOLD]);
+  });
+
+  test('never covers a login', async ({ page }) => {
+    await start(page, 5, null);
+    await minutes(page, 5.1);
+    await expect(cover(page, 'Instagram')).toBeVisible();
+    await say(page, 'login:yes');
+    await page.clock.runFor(100);
+    await expect(anyCover(page)).toHaveCount(0);
+    expect((await scripts(page)).at(-1)).toBe(LET_GO);
+    await say(page, 'login:no');
+    await page.clock.runFor(100);
+    await expect(cover(page, 'Instagram')).toBeVisible();
+  });
+
+  test('not allowing to ignore for a day hides that button and ends it', async ({ page }) => {
+    await start(page, 5, null);
+    await minutes(page, 5.1);
+    await page.getByText('Ignore for today').click();
+    await page.clock.runFor(100);
+    await expect(anyCover(page)).toHaveCount(0);
+    await page.evaluate(() => store.setAllowIgnoreForDay(false));
+    await page.clock.runFor(100);
+    await expect(cover(page, 'Instagram')).toBeVisible();
+    await expect(page.getByText('Ignore for 5 minutes')).toBeVisible();
+    await expect(page.getByText('Ignore for today')).toHaveCount(0);
+    // Allowing it again brings back the button, but not what was ignored.
+    await page.evaluate(() => store.setAllowIgnoreForDay(true));
+    await page.clock.runFor(100);
+    await expect(page.getByText('Ignore for today')).toBeVisible();
+  });
+
+  test('a changed limit applies at once, also when the old one was ignored', async ({ page }) => {
+    await start(page, 5, null);
+    await minutes(page, 5.1);
+    await page.getByText('Ignore for today').click();
+    await minutes(page, 6);
+    await expect(anyCover(page)).toHaveCount(0);
+    const setLimit = async (limit: number | null) => {
+      await page.evaluate((value) => store.setLimit('instagram', value), limit);
+      await page.clock.runFor(100);
+    };
+    await setLimit(10);
+    await expect(page.getByText('You have reached your limit of 10 min for today.')).toBeVisible();
+    await setLimit(15);
+    await expect(anyCover(page)).toHaveCount(0);
+    await setLimit(5);
+    await expect(cover(page, 'Instagram')).toBeVisible();
+    await setLimit(null);
+    await expect(anyCover(page)).toHaveCount(0);
+  });
+
+  test('a cover goes away at midnight', async ({ page }) => {
+    await start(page, 5, null);
+    await minutes(page, 5.1);
+    await page.clock.fastForward(11.9 * 60 * 60_000);
+    await page.clock.runFor(100);
+    // 23:59 or so.
+    await expect(cover(page, 'Instagram')).toBeVisible();
+    await minutes(page, 2);
+    await expect(anyCover(page)).toHaveCount(0);
+  });
+
+  test('saves limits and time while it counts, and goes on when it cannot', async ({ page }) => {
+    await start(page, 5, null);
+    await minutes(page, 1);
+    // The phone can stop the app at any time.
+    expect((await usage(page))[0]).toBeGreaterThan(50);
+    expect(JSON.parse(await page.evaluate(() => app.saved['screen-time-settings']))).toEqual({
+      limits: { instagram: 5, reels: null },
+      allowIgnoreForDay: true,
+    });
+    const errors: Error[] = [];
+    page.on('pageerror', (error) => errors.push(error));
+    await page.evaluate(() => {
+      app.isDiskFull = true;
+    });
+    await minutes(page, 4.2);
+    await expect(cover(page, 'Instagram')).toBeVisible();
+    await page.getByText('Ignore for 5 minutes').click();
+    await page.clock.runFor(100);
+    await expect(anyCover(page)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
 });
